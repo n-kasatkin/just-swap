@@ -683,6 +683,7 @@ public enum AntigravityHealth: Equatable, Sendable {
     case limited(until: Date?)
     case quarantined(reason: String?)
     case reloginRequired
+    case verificationRequired(URL)
     case tokenExpired
     case keychainUnavailable
     case foreignCredential(actualEmail: String?)
@@ -695,10 +696,37 @@ public enum AntigravityHealth: Equatable, Sendable {
         return false
     }
 
+    public var verificationURL: URL? {
+        if case .verificationRequired(let url) = self { return url }
+        return nil
+    }
+
+    public static func extractVerificationURL(from text: String) -> URL? {
+        let splitChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'<>"))
+        let trimChars = CharacterSet(charactersIn: "()[]{}.,;:")
+        let allowedPathPrefixes = ["/v3/signin/", "/signin/", "/servicelogin", "/accountchooser"]
+        for rawToken in text.components(separatedBy: splitChars) where !rawToken.isEmpty {
+            guard let start = rawToken.range(of: "https://", options: [.caseInsensitive]) else {
+                continue
+            }
+            let candidate = String(rawToken[start.lowerBound...]).trimmingCharacters(in: trimChars)
+            guard let url = URL(string: candidate),
+                  url.scheme?.lowercased() == "https",
+                  url.host?.lowercased() == "accounts.google.com" else {
+                continue
+            }
+            let lowerPath = url.path.lowercased()
+            if allowedPathPrefixes.contains(where: { lowerPath.hasPrefix($0) }) {
+                return url
+            }
+        }
+        return nil
+    }
+
     public var tone: SlotHealth.Tone {
         switch self {
         case .healthy: return .good
-        case .limited, .tokenExpired, .keychainUnavailable, .foreignCredential, .fetchError: return .warn
+        case .limited, .verificationRequired, .tokenExpired, .keychainUnavailable, .foreignCredential, .fetchError: return .warn
         case .quarantined, .reloginRequired: return .bad
         case .noCredentials, .unknown: return .neutral
         }
@@ -709,7 +737,7 @@ public enum AntigravityHealth: Equatable, Sendable {
         case .limited: return "hourglass"
         case .quarantined: return "nosign"
         case .reloginRequired: return "person.crop.circle.badge.exclamationmark"
-        case .fetchError, .foreignCredential: return "exclamationmark.triangle"
+        case .verificationRequired, .fetchError, .foreignCredential: return "exclamationmark.triangle"
         case .keychainUnavailable: return "lock"
         case .healthy, .tokenExpired, .noCredentials, .unknown: return nil
         }
@@ -721,6 +749,7 @@ public enum AntigravityHealth: Equatable, Sendable {
         case .limited(let until): return until.map { "Limit until \(clock($0))" } ?? "At limit"
         case .quarantined: return "Quarantined"
         case .reloginRequired: return "Re-login needed"
+        case .verificationRequired: return "Verify account"
         case .tokenExpired: return "Token expired"
         case .keychainUnavailable: return "Keychain locked"
         case .foreignCredential: return "Keychain drift"
@@ -736,6 +765,8 @@ public enum AntigravityHealth: Equatable, Sendable {
             return "Held out of rotation\(reason.map { " (\($0))" } ?? ""); sign in again via agy login and re-capture this slot"
         case .reloginRequired:
             return "The OAuth refresh token was rejected; sign in again with agy login"
+        case .verificationRequired:
+            return "Google requires browser verification for this account"
         case .tokenExpired:
             return "Access token expired; agy refreshes it automatically on the next request"
         case .keychainUnavailable:
@@ -865,6 +896,9 @@ public struct AntigravityAccount: Codable, Sendable, Equatable, Identifiable {
         }
         if let foreignEmail {
             return .foreignCredential(actualEmail: foreignEmail)
+        }
+        if let err = usageError, let verifyURL = AntigravityHealth.extractVerificationURL(from: err) {
+            return .verificationRequired(verifyURL)
         }
         if let err = usageError, usage == nil {
             let lower = err.lowercased()

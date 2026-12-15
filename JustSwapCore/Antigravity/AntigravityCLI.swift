@@ -347,13 +347,19 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         }
     }
 
-    private static func extractErrorMessage(_ result: ProcessResult) -> String {
-        let stderr = result.stderrText
+    static func extractErrorMessage(_ result: ProcessResult) -> String {
+        let stderrText = result.stderrText
+        let stdoutText = String(decoding: result.stdout, as: UTF8.self)
+        if let verifyURL = AntigravityHealth.extractVerificationURL(from: stderrText)
+            ?? AntigravityHealth.extractVerificationURL(from: stdoutText) {
+            return verifyURL.absoluteString
+        }
+        let stderr = stderrText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .last { !$0.isEmpty }
         if let stderr { return stderr }
-        let stdout = String(decoding: result.stdout, as: UTF8.self)
+        let stdout = stdoutText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .last { !$0.isEmpty }

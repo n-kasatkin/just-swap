@@ -288,11 +288,14 @@ public actor AntigravityUsageStore {
             guard let good = lastGood, let fetchedAt = lastGoodFetchedAt else { return nil }
             let age = now.timeIntervalSince(fetchedAt)
             guard age <= AntigravityUsageStore.trustMaxAgeSeconds else { return nil }
-            if lastError == nil {
-                return good
+            if let lastError {
+                if AntigravityHealth.extractVerificationURL(from: lastError) != nil {
+                    return nil
+                }
+                // Under a transient fetch error, only trust cached usage up to `staleOKSeconds`.
+                return age <= AntigravityUsageStore.staleOKSeconds ? good : nil
             }
-            // Under a transient fetch error, only trust cached usage up to `staleOKSeconds`.
-            return age <= AntigravityUsageStore.staleOKSeconds ? good : nil
+            return good
         }
 
         public func isDue(now: Date) -> Bool {
@@ -686,8 +689,9 @@ public actor AntigravityUsageService {
             let finishedNow = now()
             let msg = error.localizedDescription
             let lower = msg.lowercased()
-            let is429 = lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("resource_exhausted")
-            let isAuth = lower.contains("invalid_grant") || lower.contains("not signed in") || lower.contains("unauthenticated") || lower.contains("401") || lower.contains("relogin")
+            let hasVerificationURL = AntigravityHealth.extractVerificationURL(from: msg) != nil
+            let is429 = !hasVerificationURL && (lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("resource_exhausted"))
+            let isAuth = !hasVerificationURL && (lower.contains("invalid_grant") || lower.contains("not signed in") || lower.contains("unauthenticated") || lower.contains("401") || lower.contains("relogin"))
             let (newlyQuarantined, reason) = await store.recordFailure(
                 email: target.email,
                 error: is429 ? "http-429" : msg,

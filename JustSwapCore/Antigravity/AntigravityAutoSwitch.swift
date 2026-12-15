@@ -427,7 +427,7 @@ public actor AntigravityAutoSwitchEngine {
         var fetchErrors: [Int: String] = [:]
         for item in evaluatedAll {
             headroomBySlot[item.account.number] = item.rawHeadroom
-            if item.binding == nil, let err = item.account.usageError {
+            if (item.binding == nil || item.account.health(for: pool).verificationURL != nil), let err = item.account.usageError {
                 fetchErrors[item.account.number] = err
             }
         }
@@ -445,7 +445,8 @@ public actor AntigravityAutoSwitchEngine {
 
         // 3. Track active unhealthy ticks.
         let activeQuarantined = active.quarantine != nil
-        let activeUnreadable = evaluatedActive.binding == nil
+        let activeNeedsVerification = active.health(for: pool).verificationURL != nil
+        let activeUnreadable = evaluatedActive.binding == nil || activeNeedsVerification
         if activeUnreadable && !activeQuarantined {
             if state.unhealthySlot == active.number {
                 state.consecutiveUnhealthyTicks += 1
@@ -462,12 +463,13 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        // Eligible candidates: enabled, not active, not quarantined, has stored credential, readable usage.
+        // Eligible candidates: enabled, not active, not quarantined, has stored credential, not awaiting verification, readable usage.
         let candidates = evaluatedAll.filter { item in
             item.account.number != active.number
                 && item.account.isEnabled
                 && item.account.quarantine == nil
                 && item.account.hasStoredCredential
+                && item.account.health(for: pool).verificationURL == nil
                 && item.binding != nil
         }
 

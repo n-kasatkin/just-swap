@@ -472,7 +472,11 @@ final class AntigravityAppModel {
             await reload()
             reloadHistoryAndLog()
         } catch {
-            rowErrors[slot] = error.localizedDescription
+            if AntigravityHealth.extractVerificationURL(from: error.localizedDescription) != nil {
+                await reload()
+            } else {
+                rowErrors[slot] = error.localizedDescription
+            }
         }
     }
 

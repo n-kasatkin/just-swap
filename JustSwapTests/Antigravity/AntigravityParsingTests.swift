@@ -119,4 +119,67 @@ struct AntigravityParsingTests {
         let earlyWeek = resetAt.addingTimeInterval(-(7 * 86400 - 6 * 3600))
         #expect(WeeklyPaceCalculator.compute(usedPct: 40.0, resetAt: resetAt, fetchedAt: earlyWeek) == nil)
     }
+
+    @Test func verificationURLDetectionAndHealth() throws {
+        let expectedURL = try #require(URL(string: "https://accounts.google.com/v3/signin/continue?plt=abc429&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"))
+        let wrappedError = "Please verify your account at (\(expectedURL.absoluteString))."
+        let jsonEmbeddedError = #"{"error":"\#(expectedURL.absoluteString)"}"#
+
+        #expect(AntigravityHealth.extractVerificationURL(from: wrappedError) == expectedURL)
+        #expect(AntigravityHealth.extractVerificationURL(from: jsonEmbeddedError) == expectedURL)
+        #expect(AntigravityHealth.extractVerificationURL(from: "Error: https://accounts.google.com/o/oauth2/token") == nil)
+        #expect(AntigravityHealth.extractVerificationURL(from: "Error: https://accounts.google.com") == nil)
+        #expect(AntigravityHealth.extractVerificationURL(from: "Error: https://www.google.com/url?q=https://evil.com&x=gemini-code-assist/auth") == nil)
+
+        // Returns .verificationRequired when usage == nil.
+        let accountNoUsage = AntigravityAccount(number: 1, email: "user@example.com", usageError: wrappedError)
+        let healthNoUsage = accountNoUsage.health(for: .gemini)
+        #expect(healthNoUsage == .verificationRequired(expectedURL))
+        #expect(healthNoUsage.verificationURL == expectedURL)
+        #expect(healthNoUsage.tone == .warn)
+
+        // Still returns .verificationRequired even when cached usage is present.
+        let now = Date()
+        let cachedUsage = AntigravityUsage(
+            gemini: AntigravityPoolUsage(fiveHour: AntigravityQuotaBucket(id: "gemini-5h", window: "5h", remainingFraction: 0.8)),
+            fetchedAt: now.addingTimeInterval(-30)
+        )
+        let accountWithUsage = AntigravityAccount(number: 1, email: "user@example.com", usage: cachedUsage, usageError: wrappedError)
+        #expect(accountWithUsage.health(for: .gemini) == .verificationRequired(expectedURL))
+
+        // decisionUsage returns nil for verification errors even within staleOKSeconds,
+        // while still serving recent cached usage for ordinary transient fetch errors.
+        let verifyEntry = AntigravityUsageStore.Entry(
+            lastGood: cachedUsage,
+            lastGoodFetchedAt: cachedUsage.fetchedAt,
+            lastError: wrappedError
+        )
+        #expect(verifyEntry.decisionUsage(now: now) == nil)
+        let transientEntry = AntigravityUsageStore.Entry(
+            lastGood: cachedUsage,
+            lastGoodFetchedAt: cachedUsage.fetchedAt,
+            lastError: "network timeout"
+        )
+        #expect(transientEntry.decisionUsage(now: now) == cachedUsage)
+
+        // Ordinary fetch error stays .fetchError.
+        let ordinaryError = AntigravityAccount(number: 2, email: "other@example.com", usageError: "network timeout")
+        #expect(ordinaryError.health(for: .gemini) == .fetchError("network timeout"))
+        #expect(ordinaryError.health(for: .gemini).verificationURL == nil)
+    }
+
+    @Test func cliExtractErrorMessagePreservesVerificationURL() {
+        let verifyURL = "https://accounts.google.com/v3/signin/continue?plt=xyz&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+        let multiLineStderr = """
+        Account verification required before continuing.
+        Open \(verifyURL).
+        After verifying, retry the command.
+        """
+        let stderrResult = ProcessResult(status: 1, stdout: Data(), stderr: Data(multiLineStderr.utf8))
+        #expect(AntigravityCLI.extractErrorMessage(stderrResult) == verifyURL)
+
+        let ordinaryStderr = "Warning: retrying\nconnection reset by peer\n"
+        let ordinaryResult = ProcessResult(status: 1, stdout: Data(), stderr: Data(ordinaryStderr.utf8))
+        #expect(AntigravityCLI.extractErrorMessage(ordinaryResult) == "connection reset by peer")
+    }
 }

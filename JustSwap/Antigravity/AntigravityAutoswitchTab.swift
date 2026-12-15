@@ -15,12 +15,17 @@ struct AntigravityAutoswitchTab: View {
 
         VStack(alignment: .leading, spacing: Theme.pad) {
             AntigravityLiveStateCard(model: model)
+            if !model.coordinatorState.sessions.isEmpty
+                || model.coordinatorState.pendingSwitch != nil
+                || model.coordinatorState.actionRequiredMessage != nil {
+                AntigravitySessionsCard(model: model)
+            }
             if let err = model.configError { ErrorBanner(text: err) }
 
             CollapsibleSection(
                 title: "Controls",
                 count: activeControls(controlSettings),
-                total: controlSettings.count + 2,
+                total: controlSettings.count + 4,
                 expanded: $showControls
             ) {
                 ToggleCard(
@@ -38,6 +43,7 @@ struct AntigravityAutoswitchTab: View {
                     .disabled(!model.autoswitchAvailable)
                 }
                 AntigravityStrategyCard(model: model)
+                AntigravityRunningSessionsCard(model: model)
                 ForEach(controlSettings) { AntigravitySettingRow(model: model, setting: $0) }
             }
 
@@ -73,6 +79,8 @@ struct AntigravityAutoswitchTab: View {
     private func activeControls(_ keys: [ConfigSetting]) -> Int {
         (model.autoEnabled && model.autoswitchAvailable ? 1 : 0)
             + (model.setting(AntigravityStrategyCard.key)?.isSet == true ? 1 : 0)
+            + (model.setting(AntigravityRunningSessionsCard.policyKey)?.isSet == true ? 1 : 0)
+            + (model.setting(AntigravityRunningSessionsCard.herdrKey)?.isSet == true ? 1 : 0)
             + keys.filter(\.isSet).count
     }
 }
@@ -191,6 +199,84 @@ struct AntigravityStrategyCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text("\(Self.key) · \(current)").font(Theme.mono(10)).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+struct AntigravityRunningSessionsCard: View {
+    static let policyKey = "antigravity.liveProcessPolicy"
+    static let herdrKey = "antigravity.restartHerdrSessions"
+    @Bindable var model: AntigravityAppModel
+
+    var body: some View {
+        let policySetting = model.setting(Self.policyKey)
+        let policy = model.antigravitySettings.liveProcessPolicy
+        let allowsHerdr = policy.allowsHerdrRestartControl
+
+        Card {
+            HStack(alignment: .center, spacing: Theme.gap) {
+                Image(systemName: "terminal")
+                    .font(Theme.font(14)).foregroundStyle(Theme.secondary).frame(width: 16)
+                Text("Running sessions").font(Theme.font(13, .medium))
+                Spacer(minLength: Theme.gap)
+                AntigravityChoicePicker(model: model, key: Self.policyKey) { raw in
+                    AntigravityLiveProcessPolicy.parse(raw).policy.label
+                }
+                if policySetting?.isSet == true {
+                    Button { Task { await model.unsetConfig(key: Self.policyKey) } } label: {
+                        Image(systemName: "arrow.uturn.backward").font(Theme.font(11))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.muted).help("Reset to Smart switch")
+                }
+            }
+
+            Text(policy.summary)
+                .font(Theme.font(11))
+                .foregroundStyle(policy.isUnknown ? Theme.warn : Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if model.antigravitySettings.warnMigrationNoticePending {
+                HStack(alignment: .top, spacing: Theme.gap) {
+                    Image(systemName: "info.circle").font(Theme.font(11)).foregroundStyle(Theme.accentInk)
+                    Text("Legacy 'Warn only' moved to Smart switch so active turns finish before switching.")
+                        .font(Theme.font(10))
+                        .foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    ChipButton(title: "Got it", icon: nil) {
+                        Task { await model.acknowledgeWarnMigrationNotice() }
+                    }
+                }
+                .padding(6)
+                .background(Theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+            }
+
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+
+            HStack(alignment: .center, spacing: Theme.gap) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Resume Herdr sessions")
+                        .font(Theme.font(12, .medium))
+                        .foregroundStyle(allowsHerdr ? Theme.primary : Theme.muted)
+                    Text(allowsHerdr
+                         ? "Resume verified idle Herdr panes by exact conversation ID after switching"
+                         : "Smart switch only; your preference is preserved while inactive")
+                        .font(Theme.font(10))
+                        .foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { model.antigravitySettings.restartHerdrSessions },
+                    set: { v in Task { await model.setConfig(key: Self.herdrKey, value: v ? "true" : "false") } }
+                ))
+                .systemSwitch()
+                .disabled(!allowsHerdr)
+            }
+            .opacity(allowsHerdr ? 1 : 0.6)
+
+            Text("\(Self.policyKey) · \(policy.rawValue)")
+                .font(Theme.mono(10)).foregroundStyle(Theme.muted)
         }
     }
 }
@@ -323,9 +409,12 @@ private enum AntigravityEventRow {
             let slotLabel = activeSlot.map { "#\($0)" } ?? "none"
             let errSuffix = errors.isEmpty ? "" : " (\(errors.count) err)"
             return ("antenna.radiowaves.left.and.right", errors.isEmpty ? .neutral : .warn, "Polled \(slotLabel) [\(pool.rawValue)]\(errSuffix)")
-        case .switched(_, let trigger, let fromSlot, _, let toSlot, let toEmail, _):
+        case .switched(_, let trigger, let fromSlot, _, let toSlot, let toEmail, let warnings):
             let from = fromSlot.map { "#\($0)" } ?? "—"
-            return ("arrow.triangle.2.circlepath", .good, "Switched \(from) → #\(toSlot) (\(toEmail)) · \(trigger)")
+            if warnings.isEmpty {
+                return ("arrow.triangle.2.circlepath", .good, "Switched \(from) → #\(toSlot) (\(toEmail)) · \(trigger)")
+            }
+            return ("exclamationmark.triangle", .warn, "Partial switch \(from) → #\(toSlot) (\(toEmail)) · \(warnings.first ?? "")")
         case .noSwitch(_, let reason, let detail):
             return ("checkmark.circle", .neutral, detail.map { "\(reason): \($0)" } ?? reason)
         case .deferred(_, let reason, let pids):

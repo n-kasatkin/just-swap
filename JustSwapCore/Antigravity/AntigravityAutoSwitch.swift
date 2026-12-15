@@ -147,9 +147,12 @@ public actor AntigravityAutoSwitchEngine {
     public nonisolated let vault: AntigravityVault
     public nonisolated let usageService: AntigravityUsageService
     public nonisolated let cli: any AntigravityCLIProtocol
+    public nonisolated let herdrRestarter: any AntigravityHerdrRestarting
+    public nonisolated let coordinator: AntigravitySwitchCoordinator
     private let now: @Sendable () -> Date
 
     private var state: PersistedState
+    private var pendingLeftContext: (fromSlot: Int, rawHeadroom: Double?)?
     private var loopTask: Task<Void, Never>?
     private var sleepTask: Task<Void, Never>?
     private var sleepContinuation: CheckedContinuation<Void, Never>?
@@ -160,12 +163,22 @@ public actor AntigravityAutoSwitchEngine {
         vault: AntigravityVault,
         usageService: AntigravityUsageService,
         cli: any AntigravityCLIProtocol = AntigravityCLI(),
+        herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter(),
+        coordinator: AntigravitySwitchCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         onEvent: (@Sendable (AntigravityAutoEvent) async -> Void)? = nil
     ) {
         self.vault = vault
         self.usageService = usageService
         self.cli = cli
+        self.herdrRestarter = herdrRestarter
+        self.coordinator = coordinator ?? AntigravitySwitchCoordinator(
+            vault: vault,
+            cli: cli,
+            herdrRestarter: herdrRestarter,
+            usageStore: usageService.store,
+            now: now
+        )
         self.now = now
         self.onEventHandler = onEvent
         self.state = (try? AntigravityAtomicIO.readJSON(PersistedState.self, from: vault.autoswitchStateURL))
@@ -208,7 +221,50 @@ public actor AntigravityAutoSwitchEngine {
     public func stop() {
         loopTask?.cancel()
         loopTask = nil
+        pendingLeftContext = nil
         wake()
+        let coord = coordinator
+        Task { await coord.cancelPendingAutomaticSwitch(reason: "Autoswitch stopped") }
+    }
+
+    /// Reconciles any pending switch through the coordinator and, if a deferred automatic
+    /// switch commits, updates/persists cooldown and anti-flap state and publishes `.switched`.
+    @discardableResult
+    public func reconcilePendingSwitch() async -> AntigravitySwitchOutcome? {
+        let outcome = await coordinator.reconcileAndProcessPending()
+        guard case .switched(let coordinated) = outcome else {
+            return outcome
+        }
+        guard case .automatic(let trigger) = coordinated.source else {
+            pendingLeftContext = nil
+            return outcome
+        }
+
+        let switchNow = now()
+        let leftSlot = coordinated.switchResult.fromSlot ?? pendingLeftContext?.fromSlot
+        var leftRawHeadroom: Double?
+        if let pendingLeftContext, pendingLeftContext.fromSlot == leftSlot {
+            leftRawHeadroom = pendingLeftContext.rawHeadroom
+        }
+        if leftRawHeadroom == nil,
+           let fromEmail = coordinated.switchResult.fromEmail,
+           let settings = try? await vault.loadSettings()
+        {
+            let entry = await usageService.store.entry(for: fromEmail)
+            if let usage = entry.decisionUsage(now: switchNow) ?? entry.lastGood {
+                leftRawHeadroom = AntigravitySwitchMath.rawHeadroom(for: usage, pool: settings.pool)
+            }
+        }
+        pendingLeftContext = nil
+
+        _ = await recordAutomaticSwitch(
+            coordinated: coordinated,
+            trigger: trigger,
+            timestamp: switchNow,
+            leftSlot: leftSlot,
+            leftRawHeadroom: leftRawHeadroom
+        )
+        return outcome
     }
 
     public func wake() {
@@ -276,9 +332,10 @@ public actor AntigravityAutoSwitchEngine {
             return emitted
         }
 
-        // 1. Keychain drift guard.
+        // 1. Keychain drift guard (never overwrite live Keychain while agy sessions are active).
         if settings.guardKeychainDrift {
-            if let drift = try? await vault.checkAndGuardKeychainDrift(reassert: true),
+            let canReassert = cli.runningAgyPIDs().isEmpty
+            if let drift = try? await vault.checkAndGuardKeychainDrift(reassert: canReassert),
                drift.drifted,
                let expectedSlot = drift.expectedSlot,
                let expectedEmail = drift.expectedEmail
@@ -291,6 +348,12 @@ public actor AntigravityAutoSwitchEngine {
                     reasserted: drift.reasserted
                 )))
             }
+        }
+
+        // Advance any pending manual switch before evaluating automatic rules.
+        let coordState = await coordinator.currentState()
+        if let pending = coordState.pendingSwitch, !pending.source.isAutomatic {
+            _ = await coordinator.reconcileAndProcessPending()
         }
 
         // 2. Load roster and optionally refresh due slots.
@@ -441,6 +504,8 @@ public actor AntigravityAutoSwitchEngine {
         let leavesBeforeLine = (strategy == "consume-first" || strategy == "priority-consume-first")
 
         if !isEmergency && !activeOverLine && !leavesBeforeLine {
+            pendingLeftContext = nil
+            await coordinator.cancelPendingAutomaticSwitch(reason: "Active slot is below threshold")
             if let b = evaluatedActive.binding {
                 emitted.append(await publish(.noSwitch(
                     timestamp: tickNow,
@@ -663,6 +728,8 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         guard let target = chosen else {
+            pendingLeftContext = nil
+            await coordinator.cancelPendingAutomaticSwitch(reason: noSwitchReason ?? "no-candidate")
             let allExhausted = (activeExhausted || activeQuarantined || activeUnhealthyFailover)
                 && candidates.allSatisfy { ($0.rawHeadroom ?? 0) <= 0 }
             if allExhausted {
@@ -680,47 +747,74 @@ public actor AntigravityAutoSwitchEngine {
             return emitted
         }
 
-        // 4. Live process policy check.
-        let runningPIDs = cli.runningAgyPIDs()
-        var extraWarnings: [String] = []
-        if !runningPIDs.isEmpty {
-            switch settings.liveProcessPolicy {
-            case .deferSwitch:
-                emitted.append(await publish(.deferred(
-                    timestamp: tickNow,
-                    reason: "Active agy process running during \(trigger) switch to slot \(target.account.number)",
-                    runningPIDs: runningPIDs
-                )))
-                return emitted
-            case .warn:
-                extraWarnings.append("Running agy process(es) detected: \(runningPIDs.map(String.init).joined(separator: ", "))")
-            }
-        }
-
-        // 5. Execute transactional switch.
-        do {
-            let switchResult = try await vault.switchTo(slot: target.account.number, force: false, trigger: trigger)
-            state.lastSwitchAt = tickNow
-            state.lastLeftSlot = active.number
-            state.lastLeftRawHeadroom = evaluatedActive.rawHeadroom
-            state.consecutiveUnhealthyTicks = 0
-            state.unhealthySlot = nil
-            saveState()
-
-            emitted.append(await publish(.switched(
-                timestamp: tickNow,
+        // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
+        let outcome = await coordinator.requestSwitch(
+            toSlot: target.account.number,
+            source: .automatic(trigger: trigger)
+        )
+        switch outcome {
+        case .switched(let coordinated):
+            pendingLeftContext = nil
+            emitted.append(await recordAutomaticSwitch(
+                coordinated: coordinated,
                 trigger: trigger,
-                fromSlot: switchResult.fromSlot,
-                fromEmail: switchResult.fromEmail,
-                toSlot: switchResult.toSlot,
-                toEmail: switchResult.toEmail,
-                warnings: switchResult.warnings + extraWarnings
+                timestamp: tickNow,
+                leftSlot: active.number,
+                leftRawHeadroom: evaluatedActive.rawHeadroom
+            ))
+        case .deferred(let reason, let runningPIDs, _):
+            pendingLeftContext = (fromSlot: active.number, rawHeadroom: evaluatedActive.rawHeadroom)
+            emitted.append(await publish(.deferred(
+                timestamp: tickNow,
+                reason: reason,
+                runningPIDs: runningPIDs
             )))
-        } catch {
-            emitted.append(await publish(.error(timestamp: now(), message: "Switch to slot \(target.account.number) failed: \(error.localizedDescription)")))
+        case .supersededByManual:
+            pendingLeftContext = nil
+            emitted.append(await publish(.noSwitch(
+                timestamp: tickNow,
+                reason: "manual-pending",
+                detail: "Manual switch is pending"
+            )))
+        case .noChange(let reason):
+            pendingLeftContext = nil
+            emitted.append(await publish(.noSwitch(
+                timestamp: tickNow,
+                reason: reason,
+                detail: nil
+            )))
+        case .failed(let message):
+            pendingLeftContext = nil
+            emitted.append(await publish(.error(timestamp: now(), message: message)))
         }
 
         return emitted
+    }
+
+    private func recordAutomaticSwitch(
+        coordinated: AntigravityCoordinatedSwitchResult,
+        trigger: String,
+        timestamp: Date,
+        leftSlot: Int?,
+        leftRawHeadroom: Double?
+    ) async -> AntigravityAutoEvent {
+        // Start cooldown only on a confirmed switch.
+        state.lastSwitchAt = timestamp
+        state.lastLeftSlot = leftSlot
+        state.lastLeftRawHeadroom = leftRawHeadroom
+        state.consecutiveUnhealthyTicks = 0
+        state.unhealthySlot = nil
+        saveState()
+
+        return await publish(.switched(
+            timestamp: timestamp,
+            trigger: trigger,
+            fromSlot: coordinated.switchResult.fromSlot,
+            fromEmail: coordinated.switchResult.fromEmail,
+            toSlot: coordinated.switchResult.toSlot,
+            toEmail: coordinated.switchResult.toEmail,
+            warnings: coordinated.warnings
+        ))
     }
 
     private func publish(_ event: AntigravityAutoEvent) async -> AntigravityAutoEvent {

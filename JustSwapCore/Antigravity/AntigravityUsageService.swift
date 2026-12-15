@@ -597,7 +597,8 @@ public actor AntigravityUsageService {
             }
         }
 
-        if !isActive && !force && settings.liveProcessPolicy == .deferSwitch {
+        // Never swap the live Keychain out from under a running agy session during background or manual probes.
+        if !isActive {
             let pids = cli.runningAgyPIDs()
             if !pids.isEmpty {
                 throw AntigravityError.liveProcessDeferred(pids: pids)
@@ -623,6 +624,10 @@ public actor AntigravityUsageService {
             if isActive {
                 let drift = try await vault.checkAndGuardKeychainDrift(reassert: false)
                 if drift.drifted {
+                    let pids = cli.runningAgyPIDs()
+                    if !pids.isEmpty {
+                        throw AntigravityError.liveProcessDeferred(pids: pids)
+                    }
                     // Live Keychain doesn't match active slot: probe safely via journal so we read this slot's quota.
                     rawUsage = try await vault.probeWithJournal(slot: slot) { [cli] in
                         try await cli.usageJSON()
@@ -673,6 +678,9 @@ public actor AntigravityUsageService {
                 now: finishedNow
             )
             await logUsageLine(email: target.email, usage: enriched)
+        } catch AntigravityError.liveProcessDeferred(let pids) {
+            await store.releaseLease(email: target.email, owner: leaseOwner)
+            throw AntigravityError.liveProcessDeferred(pids: pids)
         } catch {
             await store.releaseLease(email: target.email, owner: leaseOwner)
             let finishedNow = now()

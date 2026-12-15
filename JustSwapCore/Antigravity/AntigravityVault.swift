@@ -503,7 +503,8 @@ public actor AntigravityVault {
     public func switchTo(
         slot: Int,
         force: Bool = false,
-        trigger: String? = nil
+        trigger: String? = nil,
+        recordHistory: Bool = true
     ) async throws -> AntigravitySwitchResult {
         try await withFileLock {
             _ = try await recoverInterruptedProbeUnlocked()
@@ -615,16 +616,18 @@ public actor AntigravityVault {
             }
             appendLogUnlocked(level: "INFO", message: logLine)
 
-            let record = AntigravitySwitchRecord(
-                date: ts,
-                fromSlot: fromNum,
-                fromEmail: fromEmail,
-                toSlot: target.number,
-                toEmail: target.email,
-                trigger: trigger,
-                warnings: warnings
-            )
-            appendSwitchRecordUnlocked(record)
+            if recordHistory {
+                let record = AntigravitySwitchRecord(
+                    date: ts,
+                    fromSlot: fromNum,
+                    fromEmail: fromEmail,
+                    toSlot: target.number,
+                    toEmail: target.email,
+                    trigger: trigger,
+                    warnings: warnings
+                )
+                appendSwitchRecordUnlocked(record)
+            }
 
             return AntigravitySwitchResult(
                 fromSlot: fromNum,

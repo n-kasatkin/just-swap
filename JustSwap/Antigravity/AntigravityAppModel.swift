@@ -33,12 +33,15 @@ final class AntigravityAppModel {
 
     let vault: AntigravityVault
     let cli: any AntigravityCLIProtocol
+    let herdrRestarter: any AntigravityHerdrRestarting
     let usageService: AntigravityUsageService
+    let coordinator: AntigravitySwitchCoordinator
     let engine: AntigravityAutoSwitchEngine
     @ObservationIgnored private let notifier = Notifier()
     @ObservationIgnored private var timers: [Timer] = []
     @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
     @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var coordinatorTask: Task<Void, Never>?
     @ObservationIgnored private var loadInFlight = false
     @ObservationIgnored private var reloadQueued = false
     @ObservationIgnored private let noAutoswitch: Bool
@@ -49,6 +52,7 @@ final class AntigravityAppModel {
     var activeAccount: AntigravityAccount?
     var settings: [ConfigSetting] = []
     var antigravitySettings: AntigravitySettings = .defaults
+    var coordinatorState: AntigravitySwitchCoordinatorState = AntigravitySwitchCoordinatorState()
     var autoStatus: AutoStatus = .stopped
     var autoEvents: [AntigravityAutoEvent] = []
     var lastPollAt: Date?
@@ -87,15 +91,30 @@ final class AntigravityAppModel {
 
     init(
         vault: AntigravityVault = AntigravityVault(),
-        cli: any AntigravityCLIProtocol = AntigravityCLI()
+        cli: any AntigravityCLIProtocol = AntigravityCLI(),
+        herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter()
     ) {
         AppPrefs.register()
         MenuBarPrefs.register()
         self.vault = vault
         self.cli = cli
+        self.herdrRestarter = herdrRestarter
         let service = AntigravityUsageService(vault: vault, cli: cli)
         self.usageService = service
-        self.engine = AntigravityAutoSwitchEngine(vault: vault, usageService: service, cli: cli)
+        let coordinator = AntigravitySwitchCoordinator(
+            vault: vault,
+            cli: cli,
+            herdrRestarter: herdrRestarter,
+            usageStore: service.store
+        )
+        self.coordinator = coordinator
+        self.engine = AntigravityAutoSwitchEngine(
+            vault: vault,
+            usageService: service,
+            cli: cli,
+            herdrRestarter: herdrRestarter,
+            coordinator: coordinator
+        )
         let opts = LaunchOptions.current
         self.noAutoswitch = opts.noAutoswitch
         self.previewWindow = opts.previewWindow
@@ -112,12 +131,26 @@ final class AntigravityAppModel {
         }
         Task {
             _ = try? await vault.recoverInterruptedProbeIfNeeded()
+            coordinatorState = await coordinator.reconcileOnStartup()
             await reloadAll()
             startEventSubscription()
+            startCoordinatorSubscription()
             applyAutoEnabled()
         }
         schedule(every: 30, tolerance: 5) { model in
             await model.reload()
+        }
+        schedule(every: 2, tolerance: 0.5) { model in
+            if model.coordinatorState.pendingSwitch != nil {
+                if let outcome = await model.engine.reconcilePendingSwitch() {
+                    if case .switched(let res) = outcome, !res.source.isAutomatic {
+                        if !res.warnings.isEmpty {
+                            model.notice = res.warnings.joined(separator: " · ")
+                        }
+                        await model.reloadAll()
+                    }
+                }
+            }
         }
         schedule(every: 1, tolerance: 0.5) { model in
             model.checkWatchedFiles()
@@ -129,6 +162,8 @@ final class AntigravityAppModel {
         timers.removeAll()
         eventTask?.cancel()
         eventTask = nil
+        coordinatorTask?.cancel()
+        coordinatorTask = nil
         noBrowserSession?.cancel()
         noBrowserSession = nil
         autoStatus = .stopped
@@ -162,15 +197,33 @@ final class AntigravityAppModel {
         }
     }
 
+    private func startCoordinatorSubscription() {
+        coordinatorTask?.cancel()
+        let coord = coordinator
+        coordinatorTask = Task { [weak self] in
+            let stream = await coord.stateStream()
+            for await state in stream {
+                guard !Task.isCancelled else { break }
+                await MainActor.run { [weak self] in
+                    self?.coordinatorState = state
+                }
+            }
+        }
+    }
+
     private func applyAutoEnabled() {
         let eng = engine
+        let coord = coordinator
         if autoEnabled && autoswitchAvailable {
             autoStatus = .starting
             Task { await eng.start() }
         } else {
             autoStatus = .stopped
             nextPollAt = nil
-            Task { await eng.stop() }
+            Task {
+                await eng.stop()
+                await coord.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
+            }
         }
     }
 
@@ -189,15 +242,16 @@ final class AntigravityAppModel {
             autoStatus = .watching
         case .noSwitch(_, let reason, let detail):
             lastDecision = detail.map { "\(reason) (\($0))" } ?? reason
-        case .deferred(_, let reason, let pids):
+        case .deferred(_, let reason, _):
             lastDecision = reason
-            if !pids.isEmpty {
-                liveProcessWarning = "Running agy session(s): PID \(pids.map(String.init).joined(separator: ", "))"
+        case .switched(_, let trigger, _, _, let toSlot, _, let warnings):
+            if warnings.isEmpty {
+                lastDecision = "switched → #\(toSlot) (\(trigger))"
+            } else {
+                lastDecision = "partial switch → #\(toSlot) (\(warnings.count) warning)"
+                notice = warnings.joined(separator: " · ")
+                postNotification(for: event)
             }
-        case .switched(_, let trigger, _, _, let toSlot, let toEmail, _):
-            lastDecision = "switched → #\(toSlot) (\(trigger))"
-            postNotification(for: event)
-            notice = "Auto-switched to #\(toSlot) (\(toEmail))"
             Task { await reloadAll() }
         case .quarantined, .allExhausted, .keychainDriftDetected:
             postNotification(for: event)
@@ -207,6 +261,7 @@ final class AntigravityAppModel {
         case .error(_, let message):
             autoStatus = .error(message)
             lastDecision = message
+            actionError = message
         }
     }
 
@@ -273,6 +328,7 @@ final class AntigravityAppModel {
         do {
             let roster = try await usageService.listAccounts()
             applyRoster(roster)
+            coordinatorState = await coordinator.refreshSessionState()
             refreshError = nil
         } catch {
             refreshError = error.localizedDescription
@@ -283,12 +339,7 @@ final class AntigravityAppModel {
         accounts = roster.accounts.sorted { $0.number < $1.number }
         activeAccount = roster.activeAccount
         driftedLiveEmail = roster.driftedLiveEmail
-        if !roster.runningAgyPIDs.isEmpty {
-            let pids = roster.runningAgyPIDs.map(String.init).joined(separator: ", ")
-            liveProcessWarning = "Active agy process detected (PID \(pids)). Switching may affect the running session."
-        } else {
-            liveProcessWarning = nil
-        }
+        liveProcessWarning = nil
         loadedAt = Date()
         recordSparklineSamples(from: accounts)
     }
@@ -350,7 +401,14 @@ final class AntigravityAppModel {
     }
 
     var generalSettings: [ConfigSetting] {
-        settings.filter { $0.section != SettingsLayout.autoswitchSection }
+        let autoswitchTabKeys: Set<String> = [
+            "antigravity.pool",
+            "antigravity.liveProcessPolicy",
+            "antigravity.restartHerdrSessions",
+        ]
+        return settings.filter {
+            $0.section != SettingsLayout.autoswitchSection && !autoswitchTabKeys.contains($0.key)
+        }
     }
 
     var autoswitchSettings: [ConfigSetting] {
@@ -495,10 +553,49 @@ final class AntigravityAppModel {
 
     func switchTo(slot: Int) async {
         await runSlotAction(slot) {
-            let res = try await self.vault.switchTo(slot: slot, trigger: nil)
-            if !res.warnings.isEmpty {
-                self.notice = res.warnings.joined(separator: " · ")
+            let outcome = await self.coordinator.requestSwitch(toSlot: slot, source: .manual)
+            switch outcome {
+            case .switched(let res):
+                if !res.warnings.isEmpty {
+                    self.notice = res.warnings.joined(separator: " · ")
+                } else {
+                    self.notice = nil
+                }
+            case .deferred:
+                // Pending state and delay reason are published in `coordinatorState`.
+                self.notice = nil
+            case .supersededByManual, .noChange:
+                break
+            case .failed(let message):
+                throw AntigravityError.ioFailed(message)
             }
+        }
+    }
+
+    func cancelPendingSwitch() async {
+        await coordinator.cancelPendingSwitch(reason: "Cancelled from menu")
+        await reload()
+    }
+
+    func resumeSession(id: String) async {
+        let result = await coordinator.resumeSession(id: id)
+        if !result.warnings.isEmpty {
+            notice = result.warnings.joined(separator: " · ")
+        } else {
+            notice = nil
+        }
+        await reloadAll()
+    }
+
+    func acknowledgeWarnMigrationNotice() async {
+        do {
+            var current = try await vault.loadSettings()
+            current.warnMigrationNoticePending = false
+            try await vault.saveSettings(current)
+            antigravitySettings = current
+            settings = current.toConfigSettings()
+        } catch {
+            configError = error.localizedDescription
         }
     }
 

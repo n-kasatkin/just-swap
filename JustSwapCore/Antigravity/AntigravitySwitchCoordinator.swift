@@ -1,0 +1,844 @@
+import Foundation
+
+// MARK: - Coordinator Result & Outcome
+
+public struct AntigravityCoordinatedSwitchResult: Sendable, Equatable {
+    public var switchResult: AntigravitySwitchResult
+    public var source: AntigravitySwitchSource
+    public var warnings: [String]
+    public var fullyVerified: Bool
+    public var restartedCount: Int
+    public var failedPaneIDs: [String]
+
+    public init(
+        switchResult: AntigravitySwitchResult,
+        source: AntigravitySwitchSource = .manual,
+        warnings: [String] = [],
+        fullyVerified: Bool = true,
+        restartedCount: Int = 0,
+        failedPaneIDs: [String] = []
+    ) {
+        self.switchResult = switchResult
+        self.source = source
+        self.warnings = warnings
+        self.fullyVerified = fullyVerified
+        self.restartedCount = restartedCount
+        self.failedPaneIDs = failedPaneIDs
+    }
+}
+
+public enum AntigravitySwitchOutcome: Sendable, Equatable {
+    case switched(AntigravityCoordinatedSwitchResult)
+    case deferred(reason: String, runningPIDs: [Int32], pending: AntigravityPendingSwitch?)
+    case supersededByManual
+    case noChange(reason: String)
+    case failed(String)
+}
+
+// MARK: - Serialized Switch Coordinator
+
+/// Serializes all Antigravity account switches (both automatic and manual) and all Herdr
+/// session restarts through one actor so manual choices supersede pending automatic ones,
+/// disabling autoswitch cancels pending automatic changes, and every commit revalidates
+/// the target slot, policy, and live sessions first.
+public actor AntigravitySwitchCoordinator {
+    private struct RetainedFailure: Sendable, Equatable {
+        var pane: AntigravityHerdrPane
+        var targetSlot: Int
+        var targetEmail: String
+        var reason: String
+    }
+
+    private struct VerifiedBinding: Sendable, Equatable {
+        var slot: Int?
+        var email: String
+    }
+
+    public nonisolated let vault: AntigravityVault
+    public nonisolated let cli: any AntigravityCLIProtocol
+    public nonisolated let herdrRestarter: any AntigravityHerdrRestarting
+    private let usageStore: AntigravityUsageStore?
+    private let now: @Sendable () -> Date
+
+    private var pendingSwitch: AntigravityPendingSwitch?
+    private var failedResumeByPaneID: [String: RetainedFailure] = [:]
+    private var verifiedBySessionID: [String: VerifiedBinding] = [:]
+    private var lastPublishedState = AntigravitySwitchCoordinatorState()
+    private var subscribers: [UUID: AsyncStream<AntigravitySwitchCoordinatorState>.Continuation] = [:]
+    private var onStateChange: (@Sendable (AntigravitySwitchCoordinatorState) async -> Void)?
+
+    public init(
+        vault: AntigravityVault,
+        cli: any AntigravityCLIProtocol = AntigravityCLI(),
+        herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter(),
+        usageStore: AntigravityUsageStore? = nil,
+        now: @escaping @Sendable () -> Date = { Date() },
+        onStateChange: (@Sendable (AntigravitySwitchCoordinatorState) async -> Void)? = nil
+    ) {
+        self.vault = vault
+        self.cli = cli
+        self.herdrRestarter = herdrRestarter
+        self.usageStore = usageStore
+        self.now = now
+        self.onStateChange = onStateChange
+    }
+
+    public func currentState() -> AntigravitySwitchCoordinatorState {
+        lastPublishedState
+    }
+
+    public func stateStream() -> AsyncStream<AntigravitySwitchCoordinatorState> {
+        let id = UUID()
+        let current = lastPublishedState
+        return AsyncStream { continuation in
+            subscribers[id] = continuation
+            continuation.yield(current)
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(id) }
+            }
+        }
+    }
+
+    private func removeSubscriber(_ id: UUID) {
+        subscribers.removeValue(forKey: id)
+    }
+
+    /// Reconciles actual vault + live session state after app restart before any new action.
+    @discardableResult
+    public func reconcileOnStartup() async -> AntigravitySwitchCoordinatorState {
+        pendingSwitch = nil
+        failedResumeByPaneID = [:]
+        verifiedBySessionID = [:]
+        return await refreshSessionState()
+    }
+
+    /// Inspects current launch default and running sessions without mutating Keychain.
+    @discardableResult
+    public func refreshSessionState() async -> AntigravitySwitchCoordinatorState {
+        let vaultState = (try? await vault.loadState()) ?? AntigravityVault.VaultState()
+        let settings = (try? await vault.loadSettings()) ?? .defaults
+        let runningPIDs = cli.runningAgyPIDs()
+        let herdr = await herdrRestarter.inspectAgyPanes()
+        let snapshot = buildState(
+            vaultState: vaultState,
+            settings: settings,
+            runningPIDs: runningPIDs,
+            herdr: herdr,
+            switchingPaneIDs: [],
+            delayReason: pendingSwitch?.reason
+        )
+        await publish(snapshot)
+        return snapshot
+    }
+
+    /// Requests a switch to `targetSlot` from either `.automatic(trigger:)` or `.manual`.
+    @discardableResult
+    public func requestSwitch(
+        toSlot targetSlot: Int,
+        source: AntigravitySwitchSource
+    ) async -> AntigravitySwitchOutcome {
+        // A manual selection supersedes any pending automatic switch;
+        // an automatic decision never overrides a pending manual selection.
+        if source.isAutomatic, let pending = pendingSwitch, !pending.source.isAutomatic {
+            _ = await refreshSessionState()
+            return .supersededByManual
+        }
+
+        if !source.isAutomatic {
+            if let old = pendingSwitch, old.source.isAutomatic {
+                await vault.appendLog(
+                    level: "INFO",
+                    message: "Manual switch to slot \(targetSlot) superseded pending automatic switch to slot \(old.targetSlot)"
+                )
+            }
+            // User explicitly initiated a manual switch: clear prior auto-retry pause.
+            failedResumeByPaneID.removeAll()
+        }
+
+        guard let target = await validateTarget(slot: targetSlot, source: source) else {
+            if pendingSwitch?.targetSlot == targetSlot {
+                pendingSwitch = nil
+            }
+            _ = await refreshSessionState()
+            return .failed("Target slot \(targetSlot) is unavailable or missing credentials")
+        }
+
+        let candidate = AntigravityPendingSwitch(
+            targetSlot: target.number,
+            targetEmail: target.email,
+            source: source,
+            reason: "Preparing switch to slot \(target.number)",
+            queuedAt: pendingSwitch?.targetSlot == target.number && pendingSwitch?.source == source
+                ? (pendingSwitch?.queuedAt ?? now())
+                : now()
+        )
+        pendingSwitch = candidate
+
+        return await evaluateAndCommitPending()
+    }
+
+    /// Revalidates and advances any pending switch (automatic or manual) if sessions are now safe.
+    @discardableResult
+    public func reconcileAndProcessPending() async -> AntigravitySwitchOutcome? {
+        guard pendingSwitch != nil else {
+            _ = await refreshSessionState()
+            return nil
+        }
+        return await evaluateAndCommitPending()
+    }
+
+    /// Cancels a pending automatic switch (for example when autoswitch is disabled).
+    /// Leaves a pending manual switch intact.
+    public func cancelPendingAutomaticSwitch(reason: String = "Autoswitch disabled") async {
+        guard let pending = pendingSwitch, pending.source.isAutomatic else {
+            _ = await refreshSessionState()
+            return
+        }
+        pendingSwitch = nil
+        await vault.appendLog(
+            level: "INFO",
+            message: "Cancelled pending automatic switch to slot \(pending.targetSlot) (\(reason))"
+        )
+        _ = await refreshSessionState()
+    }
+
+    /// User-initiated cancellation of any pending switch (manual or automatic).
+    public func cancelPendingSwitch(reason: String = "Cancelled by user") async {
+        guard let pending = pendingSwitch else {
+            _ = await refreshSessionState()
+            return
+        }
+        pendingSwitch = nil
+        let kind = pending.source.isAutomatic ? "automatic" : "manual"
+        await vault.appendLog(
+            level: "INFO",
+            message: "Cancelled pending \(kind) switch to slot \(pending.targetSlot) (\(reason))"
+        )
+        _ = await refreshSessionState()
+    }
+
+    /// User-initiated resume for a Herdr session that previously failed or needs recovery.
+    @discardableResult
+    public func resumeSession(id: String) async -> AntigravityHerdrRestartResult {
+        let vaultState = (try? await vault.loadState()) ?? AntigravityVault.VaultState()
+        let settings = (try? await vault.loadSettings()) ?? .defaults
+        let activeAccount = vaultState.activeAccountNumber.flatMap { num in
+            vaultState.accounts.first(where: { $0.number == num })
+        }
+
+        let paneID: String
+        if id.hasPrefix("herdr:") {
+            paneID = String(id.dropFirst("herdr:".count))
+        } else {
+            paneID = id
+        }
+
+        let inspection = await herdrRestarter.inspectAgyPanes()
+        let livePane = inspection.panes.first(where: { $0.paneID == paneID })
+        let retained = failedResumeByPaneID[paneID]
+
+        guard let paneToResume: AntigravityHerdrPane = {
+            if let livePane {
+                if livePane.hasExactConversationID {
+                    return livePane
+                }
+                if let retainedConv = retained?.pane.conversationID {
+                    var copy = livePane
+                    copy.conversationID = retainedConv
+                    return copy
+                }
+                return livePane
+            }
+            if let retained {
+                // Pane exited after failed resume; force idle so user-initiated recovery can relaunch by exact ID.
+                var copy = retained.pane
+                copy.status = "idle"
+                copy.hasPendingInput = false
+                return copy
+            }
+            return nil
+        }() else {
+            let msg = "Herdr session \(paneID) is no longer available to resume"
+            await vault.appendLog(level: "WARNING", message: msg)
+            _ = await refreshSessionState()
+            return AntigravityHerdrRestartResult(warnings: [msg])
+        }
+
+        guard paneToResume.hasExactConversationID else {
+            let msg = "Cannot resume Herdr pane \(paneID): missing exact conversation ID"
+            await vault.appendLog(level: "WARNING", message: msg)
+            _ = await refreshSessionState()
+            return AntigravityHerdrRestartResult(
+                blockedPanes: [AntigravityHerdrPaneFailure(pane: paneToResume, reason: msg)],
+                warnings: [msg]
+            )
+        }
+
+        let runningPIDs = cli.runningAgyPIDs()
+        await publish(buildState(
+            vaultState: vaultState,
+            settings: settings,
+            runningPIDs: runningPIDs,
+            herdr: inspection,
+            switchingPaneIDs: [paneID],
+            delayReason: nil
+        ))
+
+        let result = await herdrRestarter.resumeAgyPanes([paneToResume])
+        let postInspection = await herdrRestarter.inspectAgyPanes()
+        let postByID = Dictionary(uniqueKeysWithValues: postInspection.panes.map { ($0.paneID, $0) })
+
+        if result.restartedPanes.contains(where: { $0.paneID == paneID }) {
+            failedResumeByPaneID.removeValue(forKey: paneID)
+            let sessionID = "herdr:\(paneID)"
+            if let activeAccount,
+               let observedEmail = postByID[paneID]?.accountEmail,
+               observedEmail.lowercased() == activeAccount.email.lowercased() {
+                verifiedBySessionID[sessionID] = VerifiedBinding(slot: activeAccount.number, email: activeAccount.email)
+                await vault.appendLog(
+                    level: "INFO",
+                    message: "User-initiated resume verified Herdr pane \(paneID) on slot \(activeAccount.number)"
+                )
+            } else {
+                verifiedBySessionID.removeValue(forKey: sessionID)
+                await vault.appendLog(
+                    level: "WARNING",
+                    message: "User-initiated resume relaunched Herdr pane \(paneID), but account identity is unverified"
+                )
+            }
+        } else if let failure = result.failedPanes.first(where: { $0.pane.paneID == paneID }) {
+            failedResumeByPaneID[paneID] = RetainedFailure(
+                pane: paneToResume,
+                targetSlot: activeAccount?.number ?? retained?.targetSlot ?? 0,
+                targetEmail: activeAccount?.email ?? retained?.targetEmail ?? "",
+                reason: failure.reason
+            )
+            await vault.appendLog(level: "WARNING", message: failure.reason)
+        }
+
+        _ = await refreshSessionState()
+        return result
+    }
+
+    // MARK: - Core Revalidation & Commit
+
+    private func evaluateAndCommitPending() async -> AntigravitySwitchOutcome {
+        guard var pending = pendingSwitch else {
+            return .noChange(reason: "no-pending-switch")
+        }
+
+        let settings = (try? await vault.loadSettings()) ?? .defaults
+        let vaultState: AntigravityVault.VaultState
+        do {
+            vaultState = try await vault.loadState()
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+
+        // Revalidate target slot before committing.
+        guard let target = await validateTarget(slot: pending.targetSlot, source: pending.source, state: vaultState) else {
+            pendingSwitch = nil
+            await vault.appendLog(
+                level: "WARNING",
+                message: "Cancelled pending switch to slot \(pending.targetSlot): target is no longer eligible"
+            )
+            await publish(buildState(
+                vaultState: vaultState,
+                settings: settings,
+                runningPIDs: cli.runningAgyPIDs(),
+                herdr: await herdrRestarter.inspectAgyPanes(),
+                switchingPaneIDs: [],
+                delayReason: nil
+            ))
+            return .failed("Pending target slot \(pending.targetSlot) is no longer available")
+        }
+
+        let runningPIDs = cli.runningAgyPIDs()
+        let herdr = await herdrRestarter.inspectAgyPanes()
+        let unmanagedPIDs = Self.unmanagedPIDs(runningPIDs: runningPIDs, herdrPanes: herdr.panes)
+        let hasAnyRunning = !runningPIDs.isEmpty || !herdr.panes.isEmpty
+
+        // Evaluate policy.
+        switch settings.liveProcessPolicy {
+        case .unknown(let raw):
+            let reason = "Unknown running-sessions policy '\(raw)' — deferring change safely"
+            pending.reason = reason
+            pendingSwitch = pending
+            await publish(buildState(
+                vaultState: vaultState,
+                settings: settings,
+                runningPIDs: runningPIDs,
+                herdr: herdr,
+                switchingPaneIDs: [],
+                delayReason: reason
+            ))
+            return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+
+        case .waitUntilClosed:
+            if hasAnyRunning {
+                let count = max(runningPIDs.count, herdr.panes.count)
+                let reason = "Waiting until \(count) running agy session(s) close"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+            return await commitSwitch(
+                target: target,
+                pending: pending,
+                settings: settings,
+                vaultState: vaultState,
+                herdrPanesToResume: []
+            )
+
+        case .newSessionsOnly:
+            if hasAnyRunning {
+                let count = max(runningPIDs.count, herdr.panes.count)
+                let reason = "Shared Keychain isolation is unavailable while \(count) agy session(s) are running; waiting for closure"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+            return await commitSwitch(
+                target: target,
+                pending: pending,
+                settings: settings,
+                vaultState: vaultState,
+                herdrPanesToResume: []
+            )
+
+        case .smartSwitch:
+            if !hasAnyRunning {
+                return await commitSwitch(
+                    target: target,
+                    pending: pending,
+                    settings: settings,
+                    vaultState: vaultState,
+                    herdrPanesToResume: []
+                )
+            }
+
+            // Unmanaged terminals (outside Herdr) are treated as unknown and defer changes.
+            if !unmanagedPIDs.isEmpty {
+                let pidList = unmanagedPIDs.map(String.init).joined(separator: ", ")
+                let reason = "Waiting for unmanaged agy terminal(s) (PID \(pidList)) to close"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+
+            // All running sessions are Herdr panes.
+            if !settings.restartHerdrSessions {
+                let reason = "Waiting for \(herdr.panes.count) running Herdr agy session(s) to close (Herdr resume is off)"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+
+            // Stop automatic retries if any pane previously failed resume.
+            let pausedPanes = herdr.panes.filter { failedResumeByPaneID[$0.paneID] != nil }
+            if !pausedPanes.isEmpty && pending.source.isAutomatic {
+                let ids = pausedPanes.map(\.paneID).joined(separator: ", ")
+                let reason = "Automatic resume paused after failure in \(ids); resume manually or cancel"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+
+            // Check that every pane is verified idle (never interrupt busy turns or pending input).
+            let busyPanes = herdr.panes.filter { !$0.isVerifiedIdle }
+            if !busyPanes.isEmpty {
+                let ids = busyPanes.map(\.paneID).joined(separator: ", ")
+                let reason = "Waiting for busy session(s) to finish turn (\(ids))"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+
+            // Every pane must carry an exact conversation ID (missing ID blocks restart).
+            let missingIDPanes = herdr.panes.filter { !$0.hasExactConversationID }
+            if !missingIDPanes.isEmpty {
+                let ids = missingIDPanes.map(\.paneID).joined(separator: ", ")
+                let reason = "Blocked: Herdr pane(s) missing exact conversation ID (\(ids))"
+                pending.reason = reason
+                pendingSwitch = pending
+                await publish(buildState(
+                    vaultState: vaultState,
+                    settings: settings,
+                    runningPIDs: runningPIDs,
+                    herdr: herdr,
+                    switchingPaneIDs: [],
+                    delayReason: reason
+                ))
+                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            }
+
+            // All panes are verified idle with exact conversation IDs: safe to switch and resume!
+            return await commitSwitch(
+                target: target,
+                pending: pending,
+                settings: settings,
+                vaultState: vaultState,
+                herdrPanesToResume: herdr.panes
+            )
+        }
+    }
+
+    private func commitSwitch(
+        target: AntigravityVault.StoredAccount,
+        pending: AntigravityPendingSwitch,
+        settings: AntigravitySettings,
+        vaultState: AntigravityVault.VaultState,
+        herdrPanesToResume: [AntigravityHerdrPane]
+    ) async -> AntigravitySwitchOutcome {
+        let switchingIDs = Set(herdrPanesToResume.map(\.paneID))
+        if !switchingIDs.isEmpty {
+            await publish(buildState(
+                vaultState: vaultState,
+                settings: settings,
+                runningPIDs: cli.runningAgyPIDs(),
+                herdr: AntigravityHerdrInspection(available: true, panes: herdrPanesToResume),
+                switchingPaneIDs: switchingIDs,
+                delayReason: nil
+            ))
+        }
+
+        let switchResult: AntigravitySwitchResult
+        do {
+            switchResult = try await vault.switchTo(
+                slot: target.number,
+                force: false,
+                trigger: pending.source.trigger,
+                recordHistory: false
+            )
+        } catch {
+            pendingSwitch = nil
+            _ = await refreshSessionState()
+            return .failed("Switch to slot \(target.number) failed: \(error.localizedDescription)")
+        }
+
+        var combinedWarnings = switchResult.warnings
+        var fullyVerified = true
+        var restartedCount = 0
+        var failedPaneIDs: [String] = []
+
+        if !herdrPanesToResume.isEmpty {
+            let restart = await herdrRestarter.resumeAgyPanes(herdrPanesToResume)
+            restartedCount = restart.restartedCount
+
+            // Re-inspect panes to verify post-resume account identity if Herdr reports it.
+            let postInspection = await herdrRestarter.inspectAgyPanes()
+            let postByID = Dictionary(uniqueKeysWithValues: postInspection.panes.map { ($0.paneID, $0) })
+
+            for pane in restart.restartedPanes {
+                failedResumeByPaneID.removeValue(forKey: pane.paneID)
+                let sessionID = "herdr:\(pane.paneID)"
+                let observedEmail = postByID[pane.paneID]?.accountEmail
+                if let observedEmail, observedEmail.lowercased() == target.email.lowercased() {
+                    verifiedBySessionID[sessionID] = VerifiedBinding(slot: target.number, email: target.email)
+                    await vault.appendLog(
+                        level: "INFO",
+                        message: "Verified Herdr pane \(pane.paneID) on slot \(target.number)"
+                    )
+                } else {
+                    verifiedBySessionID.removeValue(forKey: sessionID)
+                    fullyVerified = false
+                    let msg = "Resumed Herdr pane \(pane.paneID), but account identity is unverified"
+                    combinedWarnings.append(msg)
+                    await vault.appendLog(level: "WARNING", message: msg)
+                }
+            }
+
+            for failure in restart.failedPanes {
+                fullyVerified = false
+                failedPaneIDs.append(failure.pane.paneID)
+                failedResumeByPaneID[failure.pane.paneID] = RetainedFailure(
+                    pane: failure.pane,
+                    targetSlot: target.number,
+                    targetEmail: target.email,
+                    reason: failure.reason
+                )
+                verifiedBySessionID.removeValue(forKey: "herdr:\(failure.pane.paneID)")
+                combinedWarnings.append(failure.reason)
+                await vault.appendLog(level: "WARNING", message: failure.reason)
+            }
+
+            for blocked in restart.blockedPanes {
+                fullyVerified = false
+                verifiedBySessionID.removeValue(forKey: "herdr:\(blocked.pane.paneID)")
+                combinedWarnings.append(blocked.reason)
+                await vault.appendLog(level: "WARNING", message: blocked.reason)
+            }
+        }
+
+        let record = AntigravitySwitchRecord(
+            date: now(),
+            fromSlot: switchResult.fromSlot,
+            fromEmail: switchResult.fromEmail,
+            toSlot: switchResult.toSlot,
+            toEmail: switchResult.toEmail,
+            trigger: pending.source.trigger,
+            warnings: combinedWarnings
+        )
+        await vault.appendSwitchRecord(record)
+
+        pendingSwitch = nil
+        _ = await refreshSessionState()
+
+        return .switched(AntigravityCoordinatedSwitchResult(
+            switchResult: switchResult,
+            source: pending.source,
+            warnings: combinedWarnings,
+            fullyVerified: fullyVerified,
+            restartedCount: restartedCount,
+            failedPaneIDs: failedPaneIDs
+        ))
+    }
+
+    // MARK: - Validation & Snapshot Assembly
+
+    private func validateTarget(
+        slot: Int,
+        source: AntigravitySwitchSource,
+        state: AntigravityVault.VaultState? = nil
+    ) async -> AntigravityVault.StoredAccount? {
+        let vaultState: AntigravityVault.VaultState
+        if let state {
+            vaultState = state
+        } else {
+            guard let loaded = try? await vault.loadState() else { return nil }
+            vaultState = loaded
+        }
+        guard let acct = vaultState.accounts.first(where: { $0.number == slot }) else {
+            return nil
+        }
+        guard await vault.hasBackup(slot: acct.number, email: acct.email) else {
+            return nil
+        }
+        if source.isAutomatic {
+            if acct.disabled { return nil }
+            if let usageStore {
+                let entry = await usageStore.entry(for: acct.email)
+                if entry.quarantine != nil { return nil }
+            }
+        }
+        return acct
+    }
+
+    private func buildState(
+        vaultState: AntigravityVault.VaultState,
+        settings: AntigravitySettings,
+        runningPIDs: [Int32],
+        herdr: AntigravityHerdrInspection,
+        switchingPaneIDs: Set<String>,
+        delayReason: String?
+    ) -> AntigravitySwitchCoordinatorState {
+        let activeAcct = vaultState.activeAccountNumber.flatMap { num in
+            vaultState.accounts.first(where: { $0.number == num })
+        }
+        let accountsByEmail = Dictionary(
+            uniqueKeysWithValues: vaultState.accounts.map { ($0.email.lowercased(), $0) }
+        )
+        let unmanagedPIDs = Self.unmanagedPIDs(runningPIDs: runningPIDs, herdrPanes: herdr.panes)
+
+        var sessions: [AntigravitySessionSnapshot] = []
+        var seenPaneIDs: Set<String> = []
+
+        for pane in herdr.panes {
+            seenPaneIDs.insert(pane.paneID)
+            let sessionID = "herdr:\(pane.paneID)"
+            let failure = failedResumeByPaneID[pane.paneID]
+            let verifiedBinding = verifiedBindingFor(pane: pane, sessionID: sessionID, accountsByEmail: accountsByEmail)
+
+            let state: AntigravitySessionState
+            let reason: String?
+            let canResume: Bool
+
+            if switchingPaneIDs.contains(pane.paneID) {
+                state = .switching
+                reason = "Resuming pane \(pane.paneID) with exact conversation ID"
+                canResume = false
+            } else if let failure {
+                state = .actionRequired
+                reason = failure.reason
+                canResume = failure.pane.hasExactConversationID
+            } else if !pane.isVerifiedIdle {
+                state = .busy
+                reason = pane.blockReason
+                canResume = false
+            } else if !pane.hasExactConversationID {
+                state = .unverified
+                reason = "Missing exact conversation ID"
+                canResume = false
+            } else if pendingSwitch != nil {
+                state = .waiting
+                reason = delayReason ?? "Waiting to switch"
+                canResume = false
+            } else if verifiedBinding != nil {
+                state = .verified
+                reason = nil
+                canResume = false
+            } else {
+                state = .unverified
+                reason = "Idle; session account identity not verified"
+                canResume = settings.liveProcessPolicy == .smartSwitch && pane.hasExactConversationID
+            }
+
+            sessions.append(AntigravitySessionSnapshot(
+                id: sessionID,
+                label: "Herdr \(pane.paneID)",
+                managedByHerdr: true,
+                paneID: pane.paneID,
+                pid: pane.pid,
+                conversationID: pane.conversationID ?? failure?.pane.conversationID,
+                verifiedSlot: verifiedBinding?.slot,
+                verifiedEmail: verifiedBinding?.email,
+                pendingTargetSlot: pendingSwitch?.targetSlot,
+                pendingTargetEmail: pendingSwitch?.targetEmail,
+                state: state,
+                reason: reason,
+                canResume: canResume
+            ))
+        }
+
+        // Retain failed panes that exited so user can still see recovery / exact conversation reference.
+        for (paneID, failure) in failedResumeByPaneID.sorted(by: { $0.key < $1.key }) where !seenPaneIDs.contains(paneID) {
+            sessions.append(AntigravitySessionSnapshot(
+                id: "herdr:\(paneID)",
+                label: "Herdr \(paneID)",
+                managedByHerdr: true,
+                paneID: paneID,
+                pid: failure.pane.pid,
+                conversationID: failure.pane.conversationID,
+                verifiedSlot: nil,
+                verifiedEmail: nil,
+                pendingTargetSlot: pendingSwitch?.targetSlot,
+                pendingTargetEmail: pendingSwitch?.targetEmail,
+                state: .actionRequired,
+                reason: failure.reason,
+                canResume: failure.pane.hasExactConversationID
+            ))
+        }
+
+        // Unmanaged terminal PIDs running outside Herdr.
+        for pid in unmanagedPIDs {
+            let reason: String
+            if let pending = pendingSwitch {
+                reason = pending.reason
+            } else {
+                reason = "Unmanaged terminal; idle state and account identity cannot be verified"
+            }
+            sessions.append(AntigravitySessionSnapshot(
+                id: "pid:\(pid)",
+                label: "Terminal PID \(pid)",
+                managedByHerdr: false,
+                paneID: nil,
+                pid: pid,
+                conversationID: nil,
+                verifiedSlot: nil,
+                verifiedEmail: nil,
+                pendingTargetSlot: pendingSwitch?.targetSlot,
+                pendingTargetEmail: pendingSwitch?.targetEmail,
+                state: pendingSwitch != nil ? .waiting : .unverified,
+                reason: reason,
+                canResume: false
+            ))
+        }
+
+        let actionRequiredMsg = sessions.first(where: { $0.state == .actionRequired })?.reason
+
+        return AntigravitySwitchCoordinatorState(
+            launchDefaultSlot: activeAcct?.number,
+            launchDefaultEmail: activeAcct?.email,
+            pendingSwitch: pendingSwitch,
+            sessions: sessions,
+            delayReason: delayReason ?? pendingSwitch?.reason,
+            actionRequiredMessage: actionRequiredMsg
+        )
+    }
+
+    private func verifiedBindingFor(
+        pane: AntigravityHerdrPane,
+        sessionID: String,
+        accountsByEmail: [String: AntigravityVault.StoredAccount]
+    ) -> VerifiedBinding? {
+        if let email = pane.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            let slot = accountsByEmail[email.lowercased()]?.number
+            return VerifiedBinding(slot: slot, email: email)
+        }
+        return verifiedBySessionID[sessionID]
+    }
+
+    /// Identifies running `agy` PIDs that are not accounted for by managed Herdr panes.
+    public static func unmanagedPIDs(runningPIDs: [Int32], herdrPanes: [AntigravityHerdrPane]) -> [Int32] {
+        guard !runningPIDs.isEmpty else { return [] }
+        guard !herdrPanes.isEmpty else { return runningPIDs }
+
+        let knownManagedPIDs = Set(herdrPanes.compactMap(\.pid))
+        let panesWithoutPID = herdrPanes.filter { $0.pid == nil }.count
+        let unmatched = runningPIDs.filter { !knownManagedPIDs.contains($0) }
+
+        if unmatched.count <= panesWithoutPID {
+            return []
+        }
+        // More running agy processes than Herdr panes can account for.
+        return Array(unmatched.dropFirst(panesWithoutPID))
+    }
+
+    private func publish(_ state: AntigravitySwitchCoordinatorState) async {
+        lastPublishedState = state
+        for cont in subscribers.values {
+            cont.yield(state)
+        }
+        if let onStateChange {
+            await onStateChange(state)
+        }
+    }
+}

@@ -92,6 +92,16 @@ private func makeUsage(
     )
 }
 
+private struct NoOpHerdrRestarter: AntigravityHerdrRestarting {
+    func inspectAgyPanes() async -> AntigravityHerdrInspection {
+        AntigravityHerdrInspection(available: false, panes: [])
+    }
+
+    func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        AntigravityHerdrRestartResult()
+    }
+}
+
 private struct TestHarness {
     let dir: URL
     let clock: MutableClock
@@ -131,6 +141,7 @@ private struct TestHarness {
             vault: vault,
             usageService: usageService,
             cli: cli,
+            herdrRestarter: NoOpHerdrRestarter(),
             now: { clock.now() }
         )
 
@@ -277,7 +288,7 @@ struct AntigravityAutoSwitchTests {
         settings.strategy = "best"
         settings.threshold = 90
         settings.cooldownSeconds = 300
-        settings.liveProcessPolicy = .deferSwitch
+        settings.liveProcessPolicy = .waitUntilClosed
         let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com", "c@ex.com"], settings: settings)
         defer { h.cleanup() }
         let now = h.clock.now()
@@ -309,5 +320,89 @@ struct AntigravityAutoSwitchTests {
         h.clock.advance(by: 250)
         let afterCooldownEvents = await h.engine.runTickOnce(skipRefresh: true)
         #expect(afterCooldownEvents.contains { if case .switched(_, "proactive", 3, _, 1, "a@ex.com", _) = $0 { return true }; return false })
+    }
+
+    @Test func deferredAutomaticSwitchReconciledViaEngineUpdatesCooldownAndEmitsEvent() async throws {
+        var settings = AntigravitySettings.defaults
+        settings.strategy = "best"
+        settings.threshold = 90
+        settings.cooldownSeconds = 300
+        settings.liveProcessPolicy = .waitUntilClosed
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"], settings: settings)
+        defer { h.cleanup() }
+        let now = h.clock.now()
+
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 95, geminiWeeklyUsed: 20, geminiWeeklyReset: now.addingTimeInterval(86400 * 5), now: now))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: now.addingTimeInterval(86400 * 5), now: now))
+
+        // Capture emitted events from engine.
+        final class EventCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [AntigravityAutoEvent] = []
+            func append(_ e: AntigravityAutoEvent) {
+                lock.lock(); events.append(e); lock.unlock()
+            }
+            func all() -> [AntigravityAutoEvent] {
+                lock.lock(); defer { lock.unlock() }; return events
+            }
+        }
+        let collector = EventCollector()
+        await h.engine.setOnEvent { event in collector.append(event) }
+
+        // Defer while agy is running.
+        h.cli.setRunningPIDs([5151])
+        _ = await h.engine.runTickOnce(skipRefresh: true)
+        #expect(await h.engine.currentState().lastSwitchAt == nil)
+
+        // agy exits; reconcilePendingSwitch commits the deferred automatic switch.
+        h.cli.setRunningPIDs([])
+        h.clock.advance(by: 10)
+        let outcome = await h.engine.reconcilePendingSwitch()
+        if case .switched(let res) = outcome {
+            #expect(res.switchResult.toSlot == 2)
+            #expect(res.source == .automatic(trigger: "proactive"))
+        } else {
+            Issue.record("Expected deferred automatic switch to commit, got \(String(describing: outcome))")
+        }
+
+        let persisted = await h.engine.currentState()
+        #expect(persisted.lastSwitchAt == h.clock.now())
+        #expect(persisted.lastLeftSlot == 1)
+        #expect(persisted.lastLeftRawHeadroom == 5.0)
+        #expect(persisted.consecutiveUnhealthyTicks == 0)
+        #expect(collector.all().contains {
+            if case .switched(_, "proactive", 1, _, 2, "b@ex.com", _) = $0 { return true }
+            return false
+        })
+    }
+
+    @Test func deferredProbeOnDriftedActiveSlotDoesNotRecordFailure() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+
+        // Drift the live Keychain to slot 2's credential while slot 1 is active, and mark an agy PID running.
+        let driftedCred = AntigravityCredentialPayload(
+            token: .init(accessToken: "acc-drift", refreshToken: "ref-drift"),
+            idTokenEmail: "b@ex.com"
+        )
+        try await h.keychain.write(
+            service: h.vault.liveKeychainService,
+            account: h.vault.liveKeychainAccount,
+            value: driftedCred.encodedForKeychain()
+        )
+        h.cli.setRunningPIDs([7777])
+
+        do {
+            _ = try await h.usageService.refreshSlot(1, force: true)
+            Issue.record("Expected liveProcessDeferred")
+        } catch AntigravityError.liveProcessDeferred(let pids) {
+            #expect(pids == [7777])
+        }
+
+        let entry = await h.store.entry(for: "a@ex.com")
+        #expect(entry.lastError == nil)
+        #expect(entry.retryAt == nil)
+        #expect(entry.leaseOwner == nil)
+        #expect(entry.quarantine == nil)
     }
 }

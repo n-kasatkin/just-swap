@@ -35,21 +35,34 @@ struct AntigravityHistoryTab: View {
         Card {
             ForEach(Array(items.enumerated()), id: \.element.id) { i, r in
                 if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 1) }
-                HStack(spacing: Theme.gap) {
-                    Image(systemName: r.trigger == nil ? "hand.tap" : "arrow.triangle.2.circlepath")
-                        .font(Theme.font(11))
-                        .foregroundStyle(r.trigger == nil ? Theme.muted : Theme.secondary)
-                        .frame(width: 16)
-                    Text(slotLabel(slot: r.fromSlot, email: r.fromEmail))
-                        .font(Theme.font(12)).foregroundStyle(Theme.secondary).lineLimit(1)
-                    Image(systemName: "arrow.right").font(Theme.font(9)).foregroundStyle(Theme.muted)
-                    Text(slotLabel(slot: r.toSlot, email: r.toEmail))
-                        .font(Theme.font(12, .medium)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let t = r.trigger {
-                        Text(t).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: Theme.gap) {
+                        Image(systemName: r.warnings.isEmpty
+                              ? (r.trigger == nil ? "hand.tap" : "arrow.triangle.2.circlepath")
+                              : "exclamationmark.triangle")
+                            .font(Theme.font(11))
+                            .foregroundStyle(r.warnings.isEmpty
+                                             ? (r.trigger == nil ? Theme.muted : Theme.secondary)
+                                             : Theme.warn)
+                            .frame(width: 16)
+                        Text(slotLabel(slot: r.fromSlot, email: r.fromEmail))
+                            .font(Theme.font(12)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        Image(systemName: "arrow.right").font(Theme.font(9)).foregroundStyle(Theme.muted)
+                        Text(slotLabel(slot: r.toSlot, email: r.toEmail))
+                            .font(Theme.font(12, .medium)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let t = r.trigger {
+                            Text(t).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                        }
+                        Text(Format.clock(r.date)).font(Theme.figures(11)).foregroundStyle(Theme.secondary)
                     }
-                    Text(Format.clock(r.date)).font(Theme.figures(11)).foregroundStyle(Theme.secondary)
+                    if !r.warnings.isEmpty {
+                        Text(r.warnings.joined(separator: " · "))
+                            .font(Theme.font(10))
+                            .foregroundStyle(Theme.warn)
+                            .padding(.leading, 22)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }

@@ -328,15 +328,229 @@ public enum AntigravityPoolTarget: String, Codable, Sendable, CaseIterable, Equa
     }
 }
 
-public enum AntigravityLiveProcessPolicy: String, Codable, Sendable, CaseIterable, Equatable {
-    case warn = "warn"
-    case deferSwitch = "defer"
+public enum AntigravityLiveProcessPolicy: Codable, Sendable, Equatable, Hashable {
+    case smartSwitch
+    case newSessionsOnly
+    case waitUntilClosed
+    case unknown(String)
+
+    public static var selectableCases: [AntigravityLiveProcessPolicy] {
+        [.smartSwitch, .newSessionsOnly, .waitUntilClosed]
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .smartSwitch: return "smart-switch"
+        case .newSessionsOnly: return "new-sessions-only"
+        case .waitUntilClosed: return "wait-until-closed"
+        case .unknown(let value): return value
+        }
+    }
 
     public var label: String {
         switch self {
-        case .warn: return "Warn only"
-        case .deferSwitch: return "Defer while agy is running"
+        case .smartSwitch: return "Smart switch"
+        case .newSessionsOnly: return "New sessions only"
+        case .waitUntilClosed: return "Wait until closed"
+        case .unknown(let value): return "Unknown (\(value))"
         }
+    }
+
+    public var summary: String {
+        switch self {
+        case .smartSwitch:
+            return "Switch between turns. Apply immediately when safely idle, queue while busy, and resume verified idle Herdr panes by exact conversation ID."
+        case .newSessionsOnly:
+            return "Change the launch default without restarting existing terminals. When Keychain identity is shared with running agy sessions, wait until they close."
+        case .waitUntilClosed:
+            return "Hold account changes until all running agy sessions exit, including idle sessions, then recheck eligibility."
+        case .unknown(let value):
+            return "Unrecognized policy '\(value)'. Changes are deferred safely until you pick a supported mode."
+        }
+    }
+
+    public var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
+    }
+
+    public var allowsHerdrRestartControl: Bool {
+        self == .smartSwitch
+    }
+
+    /// Parses a persisted or user-supplied policy string.
+    /// Legacy `"defer"` maps to `.waitUntilClosed`, legacy `"warn"` maps to `.smartSwitch`
+    /// (with `migratedFromWarn == true`), and unknown values are preserved as `.unknown(raw)`.
+    public static func parse(_ raw: String) -> (policy: AntigravityLiveProcessPolicy, migratedFromWarn: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "smart-switch", "smartswitch", "smart_switch":
+            return (.smartSwitch, false)
+        case "new-sessions-only", "newsessionsonly", "new_sessions_only":
+            return (.newSessionsOnly, false)
+        case "wait-until-closed", "waituntilclosed", "wait_until_closed", "defer":
+            return (.waitUntilClosed, false)
+        case "warn":
+            return (.smartSwitch, true)
+        default:
+            return (.unknown(trimmed), false)
+        }
+    }
+
+    /// Strict parser for interactive `setSetting` calls; rejects unknown values.
+    public init?(strictRawValue: String) {
+        let (parsed, _) = Self.parse(strictRawValue)
+        if parsed.isUnknown { return nil }
+        self = parsed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = Self.parse(raw).policy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+// MARK: - Session & Coordinator State
+
+public enum AntigravitySessionState: String, Codable, Sendable, Equatable {
+    case busy
+    case waiting
+    case switching
+    case verified
+    case unverified
+    case actionRequired = "action-required"
+
+    public var label: String {
+        switch self {
+        case .busy: return "Busy"
+        case .waiting: return "Waiting"
+        case .switching: return "Switching"
+        case .verified: return "Verified"
+        case .unverified: return "Unverified"
+        case .actionRequired: return "Action required"
+        }
+    }
+
+    public var tone: SlotHealth.Tone {
+        switch self {
+        case .verified: return .good
+        case .busy, .waiting, .switching, .unverified: return .warn
+        case .actionRequired: return .bad
+        }
+    }
+}
+
+public enum AntigravitySwitchSource: Sendable, Equatable {
+    case automatic(trigger: String)
+    case manual
+
+    public var isAutomatic: Bool {
+        if case .automatic = self { return true }
+        return false
+    }
+
+    public var trigger: String? {
+        if case .automatic(let t) = self { return t }
+        return nil
+    }
+}
+
+public struct AntigravitySessionSnapshot: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var label: String
+    public var managedByHerdr: Bool
+    public var paneID: String?
+    public var pid: Int32?
+    public var conversationID: String?
+    public var verifiedSlot: Int?
+    public var verifiedEmail: String?
+    public var pendingTargetSlot: Int?
+    public var pendingTargetEmail: String?
+    public var state: AntigravitySessionState
+    public var reason: String?
+    public var canResume: Bool
+
+    public init(
+        id: String,
+        label: String,
+        managedByHerdr: Bool,
+        paneID: String? = nil,
+        pid: Int32? = nil,
+        conversationID: String? = nil,
+        verifiedSlot: Int? = nil,
+        verifiedEmail: String? = nil,
+        pendingTargetSlot: Int? = nil,
+        pendingTargetEmail: String? = nil,
+        state: AntigravitySessionState,
+        reason: String? = nil,
+        canResume: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.managedByHerdr = managedByHerdr
+        self.paneID = paneID
+        self.pid = pid
+        self.conversationID = conversationID
+        self.verifiedSlot = verifiedSlot
+        self.verifiedEmail = verifiedEmail
+        self.pendingTargetSlot = pendingTargetSlot
+        self.pendingTargetEmail = pendingTargetEmail
+        self.state = state
+        self.reason = reason
+        self.canResume = canResume
+    }
+}
+
+public struct AntigravityPendingSwitch: Sendable, Equatable {
+    public var targetSlot: Int
+    public var targetEmail: String
+    public var source: AntigravitySwitchSource
+    public var reason: String
+    public var queuedAt: Date
+
+    public init(
+        targetSlot: Int,
+        targetEmail: String,
+        source: AntigravitySwitchSource,
+        reason: String,
+        queuedAt: Date
+    ) {
+        self.targetSlot = targetSlot
+        self.targetEmail = targetEmail
+        self.source = source
+        self.reason = reason
+        self.queuedAt = queuedAt
+    }
+}
+
+public struct AntigravitySwitchCoordinatorState: Sendable, Equatable {
+    public var launchDefaultSlot: Int?
+    public var launchDefaultEmail: String?
+    public var pendingSwitch: AntigravityPendingSwitch?
+    public var sessions: [AntigravitySessionSnapshot]
+    public var delayReason: String?
+    public var actionRequiredMessage: String?
+
+    public init(
+        launchDefaultSlot: Int? = nil,
+        launchDefaultEmail: String? = nil,
+        pendingSwitch: AntigravityPendingSwitch? = nil,
+        sessions: [AntigravitySessionSnapshot] = [],
+        delayReason: String? = nil,
+        actionRequiredMessage: String? = nil
+    ) {
+        self.launchDefaultSlot = launchDefaultSlot
+        self.launchDefaultEmail = launchDefaultEmail
+        self.pendingSwitch = pendingSwitch
+        self.sessions = sessions
+        self.delayReason = delayReason
+        self.actionRequiredMessage = actionRequiredMessage
     }
 }
 
@@ -758,6 +972,9 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     public var pool: AntigravityPoolTarget
     public var liveProcessPolicy: AntigravityLiveProcessPolicy
     public var guardKeychainDrift: Bool
+    public var restartHerdrSessions: Bool
+    /// One-time migration notice flag set when a legacy `"warn"` policy is decoded into `.smartSwitch`.
+    public var warnMigrationNoticePending: Bool
 
     public init(
         threshold: Double = 90.0,
@@ -768,8 +985,10 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         strategy: String = "best",
         unhealthyTicks: Int = 3,
         pool: AntigravityPoolTarget = .gemini,
-        liveProcessPolicy: AntigravityLiveProcessPolicy = .warn,
-        guardKeychainDrift: Bool = true
+        liveProcessPolicy: AntigravityLiveProcessPolicy = .smartSwitch,
+        guardKeychainDrift: Bool = true,
+        restartHerdrSessions: Bool = true,
+        warnMigrationNoticePending: Bool = false
     ) {
         self.threshold = threshold
         self.weeklyThreshold = weeklyThreshold
@@ -781,6 +1000,67 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         self.pool = pool
         self.liveProcessPolicy = liveProcessPolicy
         self.guardKeychainDrift = guardKeychainDrift
+        self.restartHerdrSessions = restartHerdrSessions
+        self.warnMigrationNoticePending = warnMigrationNoticePending
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case threshold
+        case weeklyThreshold
+        case intervalSeconds
+        case cooldownSeconds
+        case hysteresisPct
+        case strategy
+        case unhealthyTicks
+        case pool
+        case liveProcessPolicy
+        case guardKeychainDrift
+        case restartHerdrSessions
+        case warnMigrationNoticePending
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Self.defaults
+        self.threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? d.threshold
+        self.weeklyThreshold = try c.decodeIfPresent(Double.self, forKey: .weeklyThreshold)
+        self.intervalSeconds = try c.decodeIfPresent(Double.self, forKey: .intervalSeconds) ?? d.intervalSeconds
+        self.cooldownSeconds = try c.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? d.cooldownSeconds
+        self.hysteresisPct = try c.decodeIfPresent(Double.self, forKey: .hysteresisPct) ?? d.hysteresisPct
+        self.strategy = try c.decodeIfPresent(String.self, forKey: .strategy) ?? d.strategy
+        self.unhealthyTicks = try c.decodeIfPresent(Int.self, forKey: .unhealthyTicks) ?? d.unhealthyTicks
+        self.pool = try c.decodeIfPresent(AntigravityPoolTarget.self, forKey: .pool) ?? d.pool
+
+        let storedNotice = try c.decodeIfPresent(Bool.self, forKey: .warnMigrationNoticePending)
+        if let rawPolicy = try c.decodeIfPresent(String.self, forKey: .liveProcessPolicy) {
+            let parsed = AntigravityLiveProcessPolicy.parse(rawPolicy)
+            self.liveProcessPolicy = parsed.policy
+            self.warnMigrationNoticePending = storedNotice ?? parsed.migratedFromWarn
+        } else {
+            self.liveProcessPolicy = d.liveProcessPolicy
+            self.warnMigrationNoticePending = storedNotice ?? false
+        }
+
+        self.guardKeychainDrift = try c.decodeIfPresent(Bool.self, forKey: .guardKeychainDrift) ?? d.guardKeychainDrift
+        self.restartHerdrSessions = try c.decodeIfPresent(Bool.self, forKey: .restartHerdrSessions) ?? d.restartHerdrSessions
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(threshold, forKey: .threshold)
+        try c.encodeIfPresent(weeklyThreshold, forKey: .weeklyThreshold)
+        try c.encode(intervalSeconds, forKey: .intervalSeconds)
+        try c.encode(cooldownSeconds, forKey: .cooldownSeconds)
+        try c.encode(hysteresisPct, forKey: .hysteresisPct)
+        try c.encode(strategy, forKey: .strategy)
+        try c.encode(unhealthyTicks, forKey: .unhealthyTicks)
+        try c.encode(pool, forKey: .pool)
+        try c.encode(liveProcessPolicy, forKey: .liveProcessPolicy)
+        try c.encode(guardKeychainDrift, forKey: .guardKeychainDrift)
+        try c.encode(restartHerdrSessions, forKey: .restartHerdrSessions)
+        if warnMigrationNoticePending {
+            try c.encode(warnMigrationNoticePending, forKey: .warnMigrationNoticePending)
+        }
     }
 
     public static let defaults = AntigravitySettings()
@@ -884,8 +1164,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 default: .string(d.liveProcessPolicy.rawValue),
                 min: nil,
                 max: nil,
-                choices: AntigravityLiveProcessPolicy.allCases.map(\.rawValue),
-                help: "Behavior when an active agy CLI session is running during probes or auto-switches."
+                choices: AntigravityLiveProcessPolicy.selectableCases.map(\.rawValue),
+                help: "How running agy CLI sessions are handled when switching accounts."
             ),
             ConfigSetting(
                 key: "antigravity.guardKeychainDrift",
@@ -897,6 +1177,17 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 max: nil,
                 choices: nil,
                 help: "Detect when another client replaces the live Antigravity Keychain item."
+            ),
+            ConfigSetting(
+                key: "antigravity.restartHerdrSessions",
+                value: .bool(restartHerdrSessions),
+                isSet: restartHerdrSessions != d.restartHerdrSessions,
+                kind: "bool",
+                default: .bool(d.restartHerdrSessions),
+                min: nil,
+                max: nil,
+                choices: nil,
+                help: "Resume verified idle Herdr agy panes by exact conversation ID in Smart switch mode."
             ),
         ]
     }
@@ -949,14 +1240,25 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
             }
             pool = p
         case "antigravity.liveProcessPolicy":
-            guard let policy = AntigravityLiveProcessPolicy(rawValue: trimmed) else {
-                throw AntigravityError.invalidSetting(key: key, reason: "Must be warn or defer")
+            guard let policy = AntigravityLiveProcessPolicy(strictRawValue: trimmed) else {
+                throw AntigravityError.invalidSetting(
+                    key: key,
+                    reason: "Must be smart-switch, new-sessions-only, or wait-until-closed"
+                )
             }
             liveProcessPolicy = policy
+            warnMigrationNoticePending = false
         case "antigravity.guardKeychainDrift":
             switch trimmed.lowercased() {
             case "true", "1", "yes", "on": guardKeychainDrift = true
             case "false", "0", "no", "off": guardKeychainDrift = false
+            default:
+                throw AntigravityError.invalidSetting(key: key, reason: "Must be true or false")
+            }
+        case "antigravity.restartHerdrSessions":
+            switch trimmed.lowercased() {
+            case "true", "1", "yes", "on": restartHerdrSessions = true
+            case "false", "0", "no", "off": restartHerdrSessions = false
             default:
                 throw AntigravityError.invalidSetting(key: key, reason: "Must be true or false")
             }
@@ -976,8 +1278,11 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         case "autoswitch.strategy": strategy = d.strategy
         case "autoswitch.unhealthyTicks": unhealthyTicks = d.unhealthyTicks
         case "antigravity.pool": pool = d.pool
-        case "antigravity.liveProcessPolicy": liveProcessPolicy = d.liveProcessPolicy
+        case "antigravity.liveProcessPolicy":
+            liveProcessPolicy = d.liveProcessPolicy
+            warnMigrationNoticePending = false
         case "antigravity.guardKeychainDrift": guardKeychainDrift = d.guardKeychainDrift
+        case "antigravity.restartHerdrSessions": restartHerdrSessions = d.restartHerdrSessions
         default:
             throw AntigravityError.invalidSetting(key: key, reason: "Unknown setting key")
         }
@@ -1039,9 +1344,13 @@ public enum AntigravityAutoEvent: Codable, Sendable, Equatable {
 
     public var notification: (title: String, body: String)? {
         switch self {
-        case .switched(_, let trigger, let fromSlot, _, let toSlot, let toEmail, _):
+        case .switched(_, let trigger, let fromSlot, _, let toSlot, let toEmail, let warnings):
             let from = fromSlot.map { "Slot \($0)" } ?? "(none)"
-            return ("Antigravity switched", "\(from) → Slot \(toSlot) (\(toEmail)) (\(trigger))")
+            if warnings.isEmpty {
+                return ("Antigravity switched", "\(from) → Slot \(toSlot) (\(toEmail)) (\(trigger))")
+            }
+            let detail = warnings.joined(separator: "; ")
+            return ("Antigravity switched (partial)", "\(from) → Slot \(toSlot) (\(toEmail)) (\(trigger)): \(detail)")
         case .quarantined(_, let slot, let email, let reason):
             return ("Antigravity slot quarantined", "Slot \(slot) (\(email)): \(reason)")
         case .allExhausted(_, let earliest):

@@ -27,6 +27,11 @@ struct AntigravityAccountsTab: View {
             if addOpen { AntigravityAddAccountMenu(model: model, open: $addOpen) }
             if let err = model.pageError { ErrorBanner(text: err) }
             if let warn = model.liveProcessWarning { ErrorBanner(text: warn) }
+            if !model.coordinatorState.sessions.isEmpty
+                || model.coordinatorState.pendingSwitch != nil
+                || model.coordinatorState.actionRequiredMessage != nil {
+                AntigravitySessionsCard(model: model)
+            }
             if let note = model.notice {
                 Text(note).font(Theme.font(11)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -151,6 +156,86 @@ struct AntigravityListToolsMenu: View {
     private func importAccounts() {
         guard let url = Panels.openJSON(message: "Choose a file made by Export accounts. Existing accounts are kept as they are.") else { return }
         Task { await model.importJSON(from: url) }
+    }
+}
+
+// MARK: - Running Sessions & Pending Switch Card
+
+struct AntigravitySessionsCard: View {
+    @Bindable var model: AntigravityAppModel
+
+    var body: some View {
+        let state = model.coordinatorState
+        Card {
+            HStack(spacing: Theme.gap) {
+                Text("Launch default").font(Theme.font(11)).foregroundStyle(Theme.secondary)
+                Text(model.label(forSlot: state.launchDefaultSlot))
+                    .font(Theme.font(11, .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let pending = state.pendingSwitch {
+                    StatusTag(text: "Pending → #\(pending.targetSlot)", tone: .warn)
+                    ChipButton(title: "Cancel", icon: "xmark") {
+                        Task { await model.cancelPendingSwitch() }
+                    }
+                }
+            }
+
+            if let delay = state.delayReason, !delay.isEmpty {
+                Text(delay)
+                    .font(Theme.font(10))
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let action = state.actionRequiredMessage, !action.isEmpty, action != state.delayReason {
+                Text(action)
+                    .font(Theme.font(10))
+                    .foregroundStyle(Theme.bad)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !state.sessions.isEmpty {
+                Rectangle().fill(Theme.hairline).frame(height: 1)
+                ForEach(state.sessions) { session in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: Theme.gap) {
+                            Text(session.label)
+                                .font(Theme.font(11, .medium))
+                                .lineLimit(1)
+                            StatusTag(text: session.state.label, tone: session.state.tone)
+                            Spacer(minLength: 4)
+                            if session.canResume {
+                                ChipButton(title: "Resume", icon: "play.fill", tone: Theme.accentInk) {
+                                    Task { await model.resumeSession(id: session.id) }
+                                }
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            if let verifiedEmail = session.verifiedEmail {
+                                let prefix = session.verifiedSlot.map { "#\($0) · " } ?? ""
+                                Text("Account: \(prefix)\(verifiedEmail)")
+                                    .font(Theme.font(10)).foregroundStyle(Theme.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            } else {
+                                Text("Account: unverified")
+                                    .font(Theme.font(10)).foregroundStyle(Theme.muted)
+                            }
+                            if let pendingSlot = session.pendingTargetSlot {
+                                Text("→ #\(pendingSlot)")
+                                    .font(Theme.mono(10, .medium)).foregroundStyle(Theme.warn)
+                            }
+                        }
+                        if let reason = session.reason, !reason.isEmpty {
+                            Text(reason)
+                                .font(Theme.font(10))
+                                .foregroundStyle(session.state == .actionRequired ? Theme.bad : Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,5 +1,20 @@
 import Foundation
 
+/// Active provider selected in the popover and multi-provider menu bar.
+public enum ActiveProvider: String, CaseIterable, Identifiable, Sendable {
+    case claude
+    case antigravity
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .claude: return "Claude"
+        case .antigravity: return "Antigravity"
+        }
+    }
+}
+
 /// UserDefaults keys for the status item, one per switch on the settings page.
 public enum MenuBarPrefs {
     public static let logo = "menuBarShowLogo"
@@ -12,6 +27,12 @@ public enum MenuBarPrefs {
     /// A `TitleSeparator` preset or its custom tag, and the custom string.
     public static let separator = "menuBarSeparator"
     public static let customSeparator = "menuBarSeparatorCustom"
+    /// Multi-provider menu bar visibility controls.
+    public static let followActiveClaude = "menuBarFollowActiveClaude"
+    public static let followActiveAntigravity = "menuBarFollowActiveAntigravity"
+    public static let pinnedAccounts = "menuBarPinnedAccounts"
+    public static let hiddenAccounts = "menuBarHiddenAccounts"
+    public static let antigravityShow3P = "menuBarAntigravityShow3P"
 
     public static var defaults: [String: Any] {
         let d = MenuBarItems()
@@ -19,6 +40,9 @@ public enum MenuBarPrefs {
             logo: d.logo, account: d.account, organization: d.organization,
             fiveHour: d.fiveHour, sevenDay: d.sevenDay, hidden: false,
             separator: TitleSeparator.standard, customSeparator: "",
+            followActiveClaude: true, followActiveAntigravity: true,
+            pinnedAccounts: "[]", hiddenAccounts: "[]",
+            antigravityShow3P: false,
         ]
     }
 
@@ -52,15 +76,89 @@ public enum AppPrefs {
     /// Shows the Log tab.
     public static let showLogTab = "showLogTab"
     public static let autoSwitchEnabled = "autoSwitchEnabled"
+    public static let antigravityAutoSwitchEnabled = "antigravityAutoSwitchEnabled"
+    public static let selectedProvider = "selectedProvider"
     /// Popover body text in points; every font scales from it.
     public static let textSize = "textSize"
     public static let textSizes: ClosedRange<Double> = 11...16
     public static let defaultTextSize: Double = 13
 
-    public static let defaults: [String: Bool] = [autoSwitchEnabled: true, ignoreDisabled: false, showLogTab: false]
+    public static let defaults: [String: Bool] = [
+        autoSwitchEnabled: true,
+        ignoreDisabled: false,
+        showLogTab: false,
+    ]
 
     public static func register(_ ud: UserDefaults = .standard) {
         ud.register(defaults: defaults)
+        ud.register(defaults: [
+            antigravityAutoSwitchEnabled: true,
+            selectedProvider: ActiveProvider.claude.rawValue,
+        ])
+    }
+}
+
+/// Pure value-type resolver for per-account menu bar visibility across providers.
+public struct MenuBarAccountVisibility: Equatable, Sendable {
+    public var pinned: Set<String>
+    public var hidden: Set<String>
+
+    public init(pinned: Set<String> = [], hidden: Set<String> = []) {
+        self.pinned = pinned
+        self.hidden = hidden
+    }
+
+    public init(pinnedJSON: String, hiddenJSON: String) {
+        self.pinned = Set(Self.decodeList(pinnedJSON))
+        self.hidden = Set(Self.decodeList(hiddenJSON))
+    }
+
+    public var pinnedJSON: String { Self.encodeList(pinned) }
+    public var hiddenJSON: String { Self.encodeList(hidden) }
+
+    public static func key(provider: ActiveProvider, email: String) -> String {
+        "\(provider.rawValue):\(email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    public func isVisible(key: String, isActive: Bool, followActive: Bool) -> Bool {
+        if hidden.contains(key) { return false }
+        if pinned.contains(key) { return true }
+        return isActive && followActive
+    }
+
+    public mutating func setVisible(key: String, visible: Bool, isActive: Bool, followActive: Bool) {
+        if visible {
+            hidden.remove(key)
+            if isActive && followActive {
+                pinned.remove(key)
+            } else {
+                pinned.insert(key)
+            }
+        } else {
+            pinned.remove(key)
+            if isActive && followActive {
+                hidden.insert(key)
+            } else {
+                hidden.remove(key)
+            }
+        }
+    }
+
+    private static func decodeList(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return arr
+    }
+
+    private static func encodeList(_ set: Set<String>) -> String {
+        let sorted = set.sorted()
+        guard let data = try? JSONEncoder().encode(sorted),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
     }
 }
 

@@ -6,6 +6,7 @@ import SwiftUI
 /// tab), rendered from the core's schema (kind, bounds, choices, help).
 struct SettingsPage: View {
     @Bindable var model: AppModel
+    @Bindable var antigravity: AntigravityAppModel
     @AppStorage(MenuBarPrefs.logo) private var showLogo = true
     @AppStorage(MenuBarPrefs.account) private var showAccount = false
     @AppStorage(MenuBarPrefs.organization) private var showOrganization = false
@@ -14,6 +15,11 @@ struct SettingsPage: View {
     @AppStorage(MenuBarPrefs.hidden) private var iconHidden = false
     @AppStorage(MenuBarPrefs.separator) private var separator = TitleSeparator.standard
     @AppStorage(MenuBarPrefs.customSeparator) private var customSeparator = ""
+    @AppStorage(MenuBarPrefs.followActiveClaude) private var followActiveClaude = true
+    @AppStorage(MenuBarPrefs.followActiveAntigravity) private var followActiveAntigravity = true
+    @AppStorage(MenuBarPrefs.pinnedAccounts) private var pinnedJSON = "[]"
+    @AppStorage(MenuBarPrefs.hiddenAccounts) private var hiddenJSON = "[]"
+    @AppStorage(MenuBarPrefs.antigravityShow3P) private var showAntigravity3P = false
     @AppStorage(AppPrefs.ignoreDisabled) private var ignoreDisabled = false
     @AppStorage(AppPrefs.showLogTab) private var showLogTab = false
     @Bindable private var textSize = TextSize.shared
@@ -46,28 +52,43 @@ struct SettingsPage: View {
                 }
             }
 
-            CollapsibleSection(title: "Menu bar", count: menuBarSetCount, total: 6, expanded: binding("menubar")) {
+            CollapsibleSection(title: "Menu bar", count: menuBarSetCount, total: 9, expanded: binding("menubar")) {
                 ToggleCard(icon: "circle.dotted.circle", title: "Show logo",
                            description: "The app mark. Comes back on its own when nothing else is shown.") {
                     Toggle("", isOn: $showLogo).systemSwitch()
                 }
                 ToggleCard(icon: "person.crop.circle", title: "Show account name",
-                           description: "Alias or email name of the active slot") {
+                           description: "Alias or email name of visible accounts") {
                     Toggle("", isOn: $showAccount).systemSwitch()
                 }
                 ToggleCard(icon: "building.2", title: "Show organization name",
-                           description: "Organization of the active slot, when it has one") {
+                           description: "Organization of visible accounts, when they have one") {
                     Toggle("", isOn: $showOrganization).systemSwitch()
                 }
-                ToggleCard(icon: "clock", title: "Show 5h %", description: "Usage of the active slot's 5-hour window") {
+                ToggleCard(icon: "clock", title: "Show 5h %", description: "Usage of each visible account's 5-hour window") {
                     Toggle("", isOn: $showFiveHour).systemSwitch()
                 }
-                ToggleCard(icon: "calendar", title: "Show 7d %", description: "Usage of the active slot's 7-day window") {
+                ToggleCard(icon: "calendar", title: "Show 7d %", description: "Usage of each visible account's 7-day window") {
                     Toggle("", isOn: $showSevenDay).systemSwitch()
                 }
                 ToggleCard(icon: "textformat", title: "Separator",
                            description: "Between the name, organization and percentages") {
                     separatorControl
+                }
+                ToggleCard(icon: "dot.radiowaves.left.and.right", title: "Follow active Claude",
+                           description: "Automatically show the active Claude account in the menu bar") {
+                    Toggle("", isOn: $followActiveClaude).systemSwitch()
+                }
+                ToggleCard(icon: "sparkles", title: "Follow active Antigravity",
+                           description: "Automatically show the active Antigravity account in the menu bar") {
+                    Toggle("", isOn: $followActiveAntigravity).systemSwitch()
+                }
+                ToggleCard(icon: "square.stack.3d.up", title: "Show Antigravity 3P in menu bar",
+                           description: "Append Claude & GPT (3P) usage beside Gemini (Gemini-only by default)") {
+                    Toggle("", isOn: $showAntigravity3P).systemSwitch()
+                }
+                if !model.accounts.isEmpty || !antigravity.accounts.isEmpty {
+                    menuBarAccountsCard
                 }
                 ToggleCard(icon: "menubar.dock.rectangle", title: "Hide menu bar icon",
                            description: "Removes the icon; the app and autoswitch keep running. Open just swap again from Applications or Spotlight to get this window back.") {
@@ -82,13 +103,94 @@ struct SettingsPage: View {
                     ForEach(group.settings) { SettingRow(model: model, setting: $0) }
                 }
             }
+            if !antigravity.generalSettings.isEmpty {
+                let agSettings = antigravity.generalSettings
+                CollapsibleSection(
+                    title: "Antigravity",
+                    count: agSettings.filter(\.isSet).count,
+                    total: agSettings.count,
+                    expanded: binding("antigravity")
+                ) {
+                    if let err = antigravity.configError { ErrorBanner(text: err) }
+                    ForEach(agSettings) { AntigravitySettingRow(model: antigravity, setting: $0) }
+                }
+            }
             if model.settings.isEmpty && model.configError == nil {
                 EmptyState(icon: "hourglass", text: "Loading settings…")
             }
             Text(aboutLine).font(Theme.figures(10)).foregroundStyle(Theme.muted)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
-        .task { await model.loadConfig() }
+        .task {
+            await model.loadConfig()
+            await antigravity.loadConfig()
+        }
+    }
+
+    private var menuBarAccountsCard: some View {
+        let claudeRows = model.accounts.sorted { $0.number < $1.number }
+        let agRows = antigravity.accounts.sorted { $0.number < $1.number }
+        return Card {
+            Text("Accounts in menu bar")
+                .font(Theme.font(12, .medium))
+                .foregroundStyle(Theme.primary)
+            if !claudeRows.isEmpty {
+                Text("Claude")
+                    .font(Theme.font(10, .semibold))
+                    .foregroundStyle(Theme.muted)
+                ForEach(claudeRows) { row in
+                    let key = MenuBarAccountVisibility.key(provider: .claude, email: row.email)
+                    HStack(spacing: Theme.gap) {
+                        SlotTile(number: row.number, active: row.active, size: 18)
+                        Text(model.shortName(row))
+                            .font(Theme.font(12, .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: accountVisibilityBinding(key: key, isActive: row.active, followActive: followActiveClaude))
+                            .systemSwitch()
+                            .accessibilityLabel("Show Claude \(model.shortName(row)) in menu bar")
+                    }
+                }
+            }
+            if !claudeRows.isEmpty && !agRows.isEmpty {
+                Rectangle().fill(Theme.hairline).frame(height: 1)
+            }
+            if !agRows.isEmpty {
+                Text("Antigravity")
+                    .font(Theme.font(10, .semibold))
+                    .foregroundStyle(Theme.muted)
+                ForEach(agRows) { acct in
+                    let key = MenuBarAccountVisibility.key(provider: .antigravity, email: acct.email)
+                    HStack(spacing: Theme.gap) {
+                        SlotTile(number: acct.number, active: acct.active, size: 18)
+                        Text(acct.shortName)
+                            .font(Theme.font(12, .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: accountVisibilityBinding(key: key, isActive: acct.active, followActive: followActiveAntigravity))
+                            .systemSwitch()
+                            .accessibilityLabel("Show Antigravity \(acct.shortName) in menu bar")
+                    }
+                }
+            }
+        }
+    }
+
+    private func accountVisibilityBinding(key: String, isActive: Bool, followActive: Bool) -> Binding<Bool> {
+        Binding(
+            get: {
+                let vis = MenuBarAccountVisibility(pinnedJSON: pinnedJSON, hiddenJSON: hiddenJSON)
+                return vis.isVisible(key: key, isActive: isActive, followActive: followActive)
+            },
+            set: { visible in
+                var vis = MenuBarAccountVisibility(pinnedJSON: pinnedJSON, hiddenJSON: hiddenJSON)
+                vis.setVisible(key: key, visible: visible, isActive: isActive, followActive: followActive)
+                pinnedJSON = vis.pinnedJSON
+                hiddenJSON = vis.hiddenJSON
+            }
+        )
     }
 
     /// A preset, or Custom with a field of up to `TitleSeparator.customMaxLength` characters.
@@ -128,7 +230,8 @@ struct SettingsPage: View {
     }
 
     private var menuBarSetCount: Int {
-        [showLogo, showAccount, showOrganization, showFiveHour, showSevenDay, iconHidden].filter { $0 }.count
+        [showLogo, showAccount, showOrganization, showFiveHour, showSevenDay,
+         followActiveClaude, followActiveAntigravity, showAntigravity3P, iconHidden].filter { $0 }.count
     }
 
     private var aboutLine: String {

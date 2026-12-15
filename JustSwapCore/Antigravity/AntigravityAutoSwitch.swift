@@ -1,0 +1,743 @@
+import Foundation
+
+// MARK: - Switch Line & Headroom Math
+
+public enum AntigravitySwitchMath {
+    /// Minimum raw-headroom margin & no-return recovery bar (percentage points).
+    public static let spentHeadroomPct: Double = 3.0
+    /// Ratio factor in the all-above-threshold regime (`min(2 * active, active + 3)`).
+    public static let horizonHeadroomRatio: Double = 2.0
+
+    public struct BindingBucket: Sendable, Equatable {
+        public var bucket: AntigravityQuotaBucket
+        public var line: Double
+        public var lineHeadroom: Double
+
+        public init(bucket: AntigravityQuotaBucket, line: Double, lineHeadroom: Double) {
+            self.bucket = bucket
+            self.line = line
+            self.lineHeadroom = lineHeadroom
+        }
+
+        /// Direct raw-percentage check against this bucket's own line.
+        public var over: Bool { bucket.usedPct >= line }
+        public var isExhausted: Bool { bucket.isSpent }
+    }
+
+    public static func windowLine(
+        for bucket: AntigravityQuotaBucket,
+        threshold: Double,
+        weeklyThreshold: Double?
+    ) -> Double {
+        guard let weeklyThreshold, !bucket.isFiveHour else {
+            return threshold
+        }
+        return weeklyThreshold
+    }
+
+    /// Policy headroom of one bucket mapped onto the 5h scale (`0% -> 100`, `line -> 100 - threshold`, `100% -> 0`).
+    /// Bit-identical to `100 - pct` whenever `line == threshold`.
+    public static func lineHeadroom(pct: Double, line: Double, threshold: Double) -> Double {
+        if line == threshold {
+            return 100.0 - pct
+        }
+        if pct <= line {
+            guard line > 0 else { return 100.0 - threshold }
+            return (100.0 - threshold) + threshold * (line - pct) / line
+        }
+        let denom = 100.0 - line
+        guard denom > 0 else { return 0.0 }
+        return (100.0 - threshold) * (100.0 - pct) / denom
+    }
+
+    /// The bucket holding an account back: over-line buckets first, then least policy headroom.
+    public static func bindingBucket(
+        for usage: AntigravityUsage,
+        pool: AntigravityPoolTarget,
+        threshold: Double,
+        weeklyThreshold: Double?,
+        scale: Double? = nil
+    ) -> BindingBucket? {
+        let buckets = usage.buckets(for: pool)
+        guard !buckets.isEmpty else { return nil }
+        let ruler = scale ?? threshold
+
+        var best: BindingBucket?
+        for bucket in buckets {
+            let line = windowLine(for: bucket, threshold: threshold, weeklyThreshold: weeklyThreshold)
+            let candidate = BindingBucket(
+                bucket: bucket,
+                line: line,
+                lineHeadroom: lineHeadroom(pct: bucket.usedPct, line: line, threshold: ruler)
+            )
+            if let current = best {
+                let candOver = candidate.over
+                let currOver = current.over
+                if (candOver && !currOver) || (candOver == currOver && candidate.lineHeadroom < current.lineHeadroom) {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    /// Physical raw headroom (`100 - max usedPct`) across the selected pool(s).
+    public static func rawHeadroom(for usage: AntigravityUsage, pool: AntigravityPoolTarget) -> Double? {
+        let buckets = usage.buckets(for: pool)
+        guard let maxUsed = buckets.map(\.usedPct).max() else { return nil }
+        return max(0.0, 100.0 - maxUsed)
+    }
+
+    /// Earliest weekly bucket reset timestamp within the selected pool(s).
+    public static func weeklyResetDate(for usage: AntigravityUsage, pool: AntigravityPoolTarget) -> Date? {
+        usage.buckets(for: pool)
+            .filter(\.isWeekly)
+            .compactMap(\.resetAt)
+            .min()
+    }
+
+    /// Earliest reset timestamp among spent buckets (falling back to any bucket in the selected pool).
+    public static func earliestResetDate(for usage: AntigravityUsage, pool: AntigravityPoolTarget) -> Date? {
+        let buckets = usage.buckets(for: pool)
+        let spentResets = buckets.filter(\.isSpent).compactMap(\.resetAt)
+        if let earliest = spentResets.min() {
+            return earliest
+        }
+        return buckets.compactMap(\.resetAt).min()
+    }
+
+    /// All-above-threshold margin check on RAW headroom:
+    /// `candidate >= min(active * 2.0, active + 3.0)`.
+    public static func allAboveMarginMet(candidateRawHeadroom: Double, activeRawHeadroom: Double) -> Bool {
+        let required = min(
+            activeRawHeadroom * horizonHeadroomRatio,
+            activeRawHeadroom + spentHeadroomPct
+        )
+        return candidateRawHeadroom >= required
+    }
+}
+
+// MARK: - AutoSwitch State & Engine
+
+public actor AntigravityAutoSwitchEngine {
+    public struct PersistedState: Codable, Sendable, Equatable {
+        public var lastSwitchAt: Date?
+        public var lastLeftSlot: Int?
+        public var lastLeftRawHeadroom: Double?
+        public var consecutiveUnhealthyTicks: Int
+        public var unhealthySlot: Int?
+
+        public init(
+            lastSwitchAt: Date? = nil,
+            lastLeftSlot: Int? = nil,
+            lastLeftRawHeadroom: Double? = nil,
+            consecutiveUnhealthyTicks: Int = 0,
+            unhealthySlot: Int? = nil
+        ) {
+            self.lastSwitchAt = lastSwitchAt
+            self.lastLeftSlot = lastLeftSlot
+            self.lastLeftRawHeadroom = lastLeftRawHeadroom
+            self.consecutiveUnhealthyTicks = consecutiveUnhealthyTicks
+            self.unhealthySlot = unhealthySlot
+        }
+    }
+
+    public nonisolated let vault: AntigravityVault
+    public nonisolated let usageService: AntigravityUsageService
+    public nonisolated let cli: any AntigravityCLIProtocol
+    private let now: @Sendable () -> Date
+
+    private var state: PersistedState
+    private var loopTask: Task<Void, Never>?
+    private var sleepTask: Task<Void, Never>?
+    private var sleepContinuation: CheckedContinuation<Void, Never>?
+    private var subscribers: [UUID: AsyncStream<AntigravityAutoEvent>.Continuation] = [:]
+    private var onEventHandler: (@Sendable (AntigravityAutoEvent) async -> Void)?
+
+    public init(
+        vault: AntigravityVault,
+        usageService: AntigravityUsageService,
+        cli: any AntigravityCLIProtocol = AntigravityCLI(),
+        now: @escaping @Sendable () -> Date = { Date() },
+        onEvent: (@Sendable (AntigravityAutoEvent) async -> Void)? = nil
+    ) {
+        self.vault = vault
+        self.usageService = usageService
+        self.cli = cli
+        self.now = now
+        self.onEventHandler = onEvent
+        self.state = (try? AntigravityAtomicIO.readJSON(PersistedState.self, from: vault.autoswitchStateURL))
+            ?? PersistedState()
+    }
+
+    public var isRunning: Bool {
+        loopTask != nil && !(loopTask?.isCancelled ?? true)
+    }
+
+    public func currentState() -> PersistedState {
+        state
+    }
+
+    public func setOnEvent(_ handler: (@Sendable (AntigravityAutoEvent) async -> Void)?) {
+        onEventHandler = handler
+    }
+
+    public func eventStream() -> AsyncStream<AntigravityAutoEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            subscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(id) }
+            }
+        }
+    }
+
+    private func removeSubscriber(_ id: UUID) {
+        subscribers.removeValue(forKey: id)
+    }
+
+    public func start() {
+        guard loopTask == nil else { return }
+        loopTask = Task { [weak self] in
+            await self?.runLoop()
+        }
+    }
+
+    public func stop() {
+        loopTask?.cancel()
+        loopTask = nil
+        wake()
+    }
+
+    public func wake() {
+        sleepTask?.cancel()
+        sleepTask = nil
+        if let cont = sleepContinuation {
+            sleepContinuation = nil
+            cont.resume()
+        }
+    }
+
+    private func runLoop() async {
+        while !Task.isCancelled {
+            _ = await runTickOnce(skipRefresh: false)
+            guard !Task.isCancelled else { break }
+
+            let settings = (try? await vault.loadSettings()) ?? .defaults
+            let sleepSeconds = max(15.0, settings.intervalSeconds)
+            let ts = now()
+            await emit(.sleep(timestamp: ts, seconds: sleepSeconds, until: ts.addingTimeInterval(sleepSeconds)))
+
+            await interruptibleSleep(seconds: sleepSeconds)
+        }
+        loopTask = nil
+    }
+
+    private func interruptibleSleep(seconds: TimeInterval) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                sleepContinuation = cont
+                let nanos = UInt64(max(0.05, seconds) * 1_000_000_000)
+                sleepTask?.cancel()
+                sleepTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: nanos)
+                    } catch {
+                        return
+                    }
+                    await self?.wake()
+                }
+            }
+        } onCancel: {
+            Task { await self.wake() }
+        }
+    }
+
+    // MARK: - Single Deterministic Tick
+
+    /// Executes one complete evaluation tick:
+    /// 1. Optional Keychain drift guard (`guardKeychainDrift`)
+    /// 2. Refresh due usage readings (unless `skipRefresh` is true)
+    /// 3. Evaluate strategy (`best`, `weekly-first`, `consume-first`, `priority-consume-first`)
+    /// 4. Enforce anti-flap (cooldown, hysteresis, no-return bar, all-above raw headroom) & live-process policy
+    /// 5. Execute transactional switch if warranted and persist `autoswitch_state.json`.
+    @discardableResult
+    public func runTickOnce(skipRefresh: Bool = false) async -> [AntigravityAutoEvent] {
+        var emitted: [AntigravityAutoEvent] = []
+
+        let currentNow = now()
+        let settings: AntigravitySettings
+        do {
+            settings = try await vault.loadSettings()
+        } catch {
+            emitted.append(await publish(.error(timestamp: currentNow, message: error.localizedDescription)))
+            return emitted
+        }
+
+        // 1. Keychain drift guard.
+        if settings.guardKeychainDrift {
+            if let drift = try? await vault.checkAndGuardKeychainDrift(reassert: true),
+               drift.drifted,
+               let expectedSlot = drift.expectedSlot,
+               let expectedEmail = drift.expectedEmail
+            {
+                emitted.append(await publish(.keychainDriftDetected(
+                    timestamp: now(),
+                    expectedSlot: expectedSlot,
+                    expectedEmail: expectedEmail,
+                    actualEmail: drift.actualEmail,
+                    reasserted: drift.reasserted
+                )))
+            }
+        }
+
+        // 2. Load roster and optionally refresh due slots.
+        var roster: AntigravityRoster
+        do {
+            roster = try await usageService.listAccounts()
+            if !skipRefresh {
+                if let active = roster.activeAccount {
+                    _ = try? await usageService.refreshSlot(active.number, force: false)
+                }
+                for acct in roster.accounts where !acct.active && acct.isEnabled && acct.quarantine == nil {
+                    _ = try? await usageService.refreshSlot(acct.number, force: false)
+                }
+                roster = try await usageService.listAccounts()
+            }
+        } catch {
+            emitted.append(await publish(.error(timestamp: now(), message: error.localizedDescription)))
+            return emitted
+        }
+
+        guard let active = roster.activeAccount else {
+            emitted.append(await publish(.noSwitch(timestamp: now(), reason: "no-active-account", detail: "No active Antigravity slot configured")))
+            return emitted
+        }
+
+        let tickNow = now()
+        let pool = settings.pool
+        let globalThreshold = settings.threshold
+        let weeklyThreshold = settings.weeklyThreshold
+
+        // Build per-slot metrics & poll event.
+        struct EvaluatedSlot {
+            var account: AntigravityAccount
+            var slotThreshold: Double
+            var binding: AntigravitySwitchMath.BindingBucket?
+            var rawHeadroom: Double?
+            var weeklyReset: Date?
+
+            var priority: Int { account.priority ?? 0 }
+            var isUnderAllLines: Bool { binding.map { !$0.over } ?? false }
+            var isExhausted: Bool {
+                if let raw = rawHeadroom, raw <= 0 { return true }
+                return binding?.isExhausted == true
+            }
+        }
+
+        func evaluate(_ account: AntigravityAccount) -> EvaluatedSlot {
+            let t = account.threshold ?? globalThreshold
+            let u = account.usage
+            return EvaluatedSlot(
+                account: account,
+                slotThreshold: t,
+                binding: u.flatMap {
+                    AntigravitySwitchMath.bindingBucket(
+                        for: $0,
+                        pool: pool,
+                        threshold: t,
+                        weeklyThreshold: weeklyThreshold,
+                        scale: globalThreshold
+                    )
+                },
+                rawHeadroom: u.flatMap { AntigravitySwitchMath.rawHeadroom(for: $0, pool: pool) },
+                weeklyReset: u.flatMap { AntigravitySwitchMath.weeklyResetDate(for: $0, pool: pool) }
+            )
+        }
+
+        let evaluatedActive = evaluate(active)
+        let evaluatedAll = roster.accounts.map(evaluate)
+
+        var headroomBySlot: [Int: Double?] = [:]
+        var fetchErrors: [Int: String] = [:]
+        for item in evaluatedAll {
+            headroomBySlot[item.account.number] = item.rawHeadroom
+            if item.binding == nil, let err = item.account.usageError {
+                fetchErrors[item.account.number] = err
+            }
+        }
+
+        emitted.append(await publish(.poll(
+            timestamp: tickNow,
+            activeSlot: active.number,
+            activeEmail: active.email,
+            headroomBySlot: headroomBySlot,
+            threshold: evaluatedActive.slotThreshold,
+            weeklyThreshold: weeklyThreshold,
+            pool: pool,
+            fetchErrors: fetchErrors
+        )))
+
+        // 3. Track active unhealthy ticks.
+        let activeQuarantined = active.quarantine != nil
+        let activeUnreadable = evaluatedActive.binding == nil
+        if activeUnreadable && !activeQuarantined {
+            if state.unhealthySlot == active.number {
+                state.consecutiveUnhealthyTicks += 1
+            } else {
+                state.unhealthySlot = active.number
+                state.consecutiveUnhealthyTicks = 1
+            }
+            saveState()
+        } else {
+            if state.consecutiveUnhealthyTicks != 0 || state.unhealthySlot != nil {
+                state.consecutiveUnhealthyTicks = 0
+                state.unhealthySlot = nil
+                saveState()
+            }
+        }
+
+        // Eligible candidates: enabled, not active, not quarantined, has stored credential, readable usage.
+        let candidates = evaluatedAll.filter { item in
+            item.account.number != active.number
+                && item.account.isEnabled
+                && item.account.quarantine == nil
+                && item.account.hasStoredCredential
+                && item.binding != nil
+        }
+
+        // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
+        if let leftSlot = state.lastLeftSlot,
+           let leftRaw = state.lastLeftRawHeadroom,
+           let leftEval = evaluatedAll.first(where: { $0.account.number == leftSlot }),
+           let currentLeftRaw = leftEval.rawHeadroom
+        {
+            if currentLeftRaw >= leftRaw + AntigravitySwitchMath.spentHeadroomPct {
+                state.lastLeftSlot = nil
+                state.lastLeftRawHeadroom = nil
+                saveState()
+            }
+        }
+
+        let activeExhausted = evaluatedActive.isExhausted
+        let activeOverLine = evaluatedActive.binding?.over == true
+        let activeUnhealthyFailover = activeUnreadable && state.consecutiveUnhealthyTicks >= settings.unhealthyTicks
+        let isEmergency = activeQuarantined || activeExhausted || activeUnhealthyFailover
+
+        // Transient unreadable ticks must wait `settings.unhealthyTicks` regardless of strategy.
+        if activeUnreadable && !isEmergency {
+            emitted.append(await publish(.noSwitch(
+                timestamp: tickNow,
+                reason: "unhealthy-wait",
+                detail: "Active slot unreadable (\(state.consecutiveUnhealthyTicks)/\(settings.unhealthyTicks))"
+            )))
+            return emitted
+        }
+
+        // Check if active is healthy and below line when strategy doesn't leave early.
+        let strategy = settings.strategy
+        let leavesBeforeLine = (strategy == "consume-first" || strategy == "priority-consume-first")
+
+        if !isEmergency && !activeOverLine && !leavesBeforeLine {
+            if let b = evaluatedActive.binding {
+                emitted.append(await publish(.noSwitch(
+                    timestamp: tickNow,
+                    reason: "below-threshold",
+                    detail: "\(b.bucket.window) \(Int(b.bucket.usedPct.rounded()))% < \(Int(b.line.rounded()))%"
+                )))
+            }
+            return emitted
+        }
+
+        // Cooldown enforcement (bypassed only on hard emergencies).
+        if !isEmergency, let lastSwitch = state.lastSwitchAt {
+            let elapsed = tickNow.timeIntervalSince(lastSwitch)
+            if elapsed < settings.cooldownSeconds {
+                let remaining = Int((settings.cooldownSeconds - elapsed).rounded(.up))
+                emitted.append(await publish(.noSwitch(
+                    timestamp: tickNow,
+                    reason: "cooldown",
+                    detail: "Cooldown active (\(remaining)s remaining)"
+                )))
+                return emitted
+            }
+        }
+
+        // Helper: filter no-return bar for non-emergency moves.
+        func applyNoReturnBar(_ poolList: [EvaluatedSlot]) -> [EvaluatedSlot] {
+            guard !isEmergency, let barred = state.lastLeftSlot else { return poolList }
+            return poolList.filter { $0.account.number != barred }
+        }
+
+        // Determine trigger & target candidate per strategy.
+        var trigger: String
+        if activeQuarantined {
+            trigger = "quarantined"
+        } else if activeUnhealthyFailover {
+            trigger = "unhealthy-failover"
+        } else if activeExhausted {
+            trigger = "at-limit"
+        } else if activeOverLine {
+            trigger = "proactive"
+        } else {
+            trigger = strategy
+        }
+
+        let chosen: EvaluatedSlot?
+        let noSwitchReason: String?
+
+        switch strategy {
+        case "priority-consume-first":
+            let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+            let sorted = underLine.sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                let lr = lhs.weeklyReset ?? .distantFuture
+                let rr = rhs.weeklyReset ?? .distantFuture
+                if lr != rr { return lr < rr }
+                let lh = lhs.binding?.lineHeadroom ?? -1
+                let rh = rhs.binding?.lineHeadroom ?? -1
+                if lh != rh { return lh > rh }
+                return lhs.account.number < rhs.account.number
+            }
+
+            if isEmergency || activeOverLine {
+                // Strictly lands only on under-line accounts even at limit / unhealthy!
+                chosen = sorted.first
+                noSwitchReason = chosen == nil ? "no-under-line-candidate" : nil
+            } else {
+                // Before line: leave only for a higher tier, or same tier with sooner weekly reset.
+                let activePriority = evaluatedActive.priority
+                let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
+                let better = sorted.first { cand in
+                    if cand.priority > activePriority { return true }
+                    if cand.priority == activePriority, let candReset = cand.weeklyReset, candReset < activeReset {
+                        return true
+                    }
+                    return false
+                }
+                chosen = better
+                noSwitchReason = chosen == nil ? "priority-hold" : nil
+            }
+
+        case "consume-first":
+            let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+            let sortedUnderLine = underLine.sorted { lhs, rhs in
+                let lr = lhs.weeklyReset ?? .distantFuture
+                let rr = rhs.weeklyReset ?? .distantFuture
+                if lr != rr { return lr < rr }
+                let lh = lhs.binding?.lineHeadroom ?? -1
+                let rh = rhs.binding?.lineHeadroom ?? -1
+                if lh != rh { return lh > rh }
+                return lhs.account.number < rhs.account.number
+            }
+
+            if !isEmergency && !activeOverLine {
+                let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
+                let earlier = sortedUnderLine.first { cand in
+                    if let candReset = cand.weeklyReset {
+                        return candReset < activeReset
+                    }
+                    return false
+                }
+                chosen = earlier
+                noSwitchReason = chosen == nil ? "consume-first-hold" : nil
+            } else if let bestUnder = sortedUnderLine.first {
+                chosen = bestUnder
+                noSwitchReason = nil
+            } else if isEmergency {
+                // At limit or unhealthy: any non-exhausted candidate qualifies.
+                let withRoom = candidates
+                    .filter { ($0.rawHeadroom ?? 0) > 0 }
+                    .sorted { lhs, rhs in
+                        let lr = lhs.weeklyReset ?? .distantFuture
+                        let rr = rhs.weeklyReset ?? .distantFuture
+                        if lr != rr { return lr < rr }
+                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                    }
+                chosen = withRoom.first
+                noSwitchReason = chosen == nil ? "all-exhausted" : nil
+            } else {
+                // All-above-threshold raw-headroom regime.
+                let activeRaw = evaluatedActive.rawHeadroom ?? 0
+                let betterRaw = applyNoReturnBar(candidates)
+                    .filter { cand in
+                        guard let raw = cand.rawHeadroom, raw > 0 else { return false }
+                        return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+                    }
+                    .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
+                chosen = betterRaw.first
+                noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+            }
+
+        case "weekly-first":
+            if isEmergency {
+                let withRoom = candidates
+                    .filter { ($0.rawHeadroom ?? 0) > 0 }
+                    .sorted { lhs, rhs in
+                        let lh = lhs.binding?.lineHeadroom ?? -1
+                        let rh = rhs.binding?.lineHeadroom ?? -1
+                        if lh != rh { return lh > rh }
+                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                    }
+                chosen = withRoom.first
+                noSwitchReason = chosen == nil ? "all-exhausted" : nil
+            } else {
+                let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
+                let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+                let hysteresisQualifiers = underLine.filter { cand in
+                    guard let h = cand.binding?.lineHeadroom else { return false }
+                    return h >= activeLineH + settings.hysteresisPct
+                }
+                if let bestWeekly = hysteresisQualifiers.sorted(by: { lhs, rhs in
+                    let lr = lhs.weeklyReset ?? .distantFuture
+                    let rr = rhs.weeklyReset ?? .distantFuture
+                    if lr != rr { return lr < rr }
+                    let lh = lhs.binding?.lineHeadroom ?? -1
+                    let rh = rhs.binding?.lineHeadroom ?? -1
+                    if lh != rh { return lh > rh }
+                    return lhs.account.number < rhs.account.number
+                }).first {
+                    chosen = bestWeekly
+                    noSwitchReason = nil
+                } else if underLine.isEmpty {
+                    // All-above-threshold raw-headroom regime.
+                    let activeRaw = evaluatedActive.rawHeadroom ?? 0
+                    let betterRaw = applyNoReturnBar(candidates)
+                        .filter { cand in
+                            guard let raw = cand.rawHeadroom, raw > 0 else { return false }
+                            return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+                        }
+                        .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
+                    chosen = betterRaw.first
+                    noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+                } else {
+                    chosen = nil
+                    noSwitchReason = "hysteresis"
+                }
+            }
+
+        default: // "best"
+            if isEmergency {
+                let withRoom = candidates
+                    .filter { ($0.rawHeadroom ?? 0) > 0 }
+                    .sorted { lhs, rhs in
+                        let lh = lhs.binding?.lineHeadroom ?? -1
+                        let rh = rhs.binding?.lineHeadroom ?? -1
+                        if lh != rh { return lh > rh }
+                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                    }
+                chosen = withRoom.first
+                noSwitchReason = chosen == nil ? "all-exhausted" : nil
+            } else {
+                let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
+                let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+                let hysteresisQualifiers = underLine.filter { cand in
+                    guard let h = cand.binding?.lineHeadroom else { return false }
+                    return h >= activeLineH + settings.hysteresisPct
+                }
+                if let bestRoom = hysteresisQualifiers.sorted(by: { lhs, rhs in
+                    let lh = lhs.binding?.lineHeadroom ?? -1
+                    let rh = rhs.binding?.lineHeadroom ?? -1
+                    if lh != rh { return lh > rh }
+                    return lhs.account.number < rhs.account.number
+                }).first {
+                    chosen = bestRoom
+                    noSwitchReason = nil
+                } else if underLine.isEmpty {
+                    let activeRaw = evaluatedActive.rawHeadroom ?? 0
+                    let betterRaw = applyNoReturnBar(candidates)
+                        .filter { cand in
+                            guard let raw = cand.rawHeadroom, raw > 0 else { return false }
+                            return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+                        }
+                        .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
+                    chosen = betterRaw.first
+                    noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+                } else {
+                    chosen = nil
+                    noSwitchReason = "hysteresis"
+                }
+            }
+        }
+
+        guard let target = chosen else {
+            let allExhausted = (activeExhausted || activeQuarantined || activeUnhealthyFailover)
+                && candidates.allSatisfy { ($0.rawHeadroom ?? 0) <= 0 }
+            if allExhausted {
+                let earliest = evaluatedAll
+                    .compactMap { $0.account.usage.flatMap { AntigravitySwitchMath.earliestResetDate(for: $0, pool: pool) } }
+                    .min()
+                emitted.append(await publish(.allExhausted(timestamp: tickNow, earliestResetAt: earliest)))
+            } else {
+                emitted.append(await publish(.noSwitch(
+                    timestamp: tickNow,
+                    reason: noSwitchReason ?? "no-candidate",
+                    detail: "No qualifying target slot for strategy '\(strategy)'"
+                )))
+            }
+            return emitted
+        }
+
+        // 4. Live process policy check.
+        let runningPIDs = cli.runningAgyPIDs()
+        var extraWarnings: [String] = []
+        if !runningPIDs.isEmpty {
+            switch settings.liveProcessPolicy {
+            case .deferSwitch:
+                emitted.append(await publish(.deferred(
+                    timestamp: tickNow,
+                    reason: "Active agy process running during \(trigger) switch to slot \(target.account.number)",
+                    runningPIDs: runningPIDs
+                )))
+                return emitted
+            case .warn:
+                extraWarnings.append("Running agy process(es) detected: \(runningPIDs.map(String.init).joined(separator: ", "))")
+            }
+        }
+
+        // 5. Execute transactional switch.
+        do {
+            let switchResult = try await vault.switchTo(slot: target.account.number, force: false, trigger: trigger)
+            state.lastSwitchAt = tickNow
+            state.lastLeftSlot = active.number
+            state.lastLeftRawHeadroom = evaluatedActive.rawHeadroom
+            state.consecutiveUnhealthyTicks = 0
+            state.unhealthySlot = nil
+            saveState()
+
+            emitted.append(await publish(.switched(
+                timestamp: tickNow,
+                trigger: trigger,
+                fromSlot: switchResult.fromSlot,
+                fromEmail: switchResult.fromEmail,
+                toSlot: switchResult.toSlot,
+                toEmail: switchResult.toEmail,
+                warnings: switchResult.warnings + extraWarnings
+            )))
+        } catch {
+            emitted.append(await publish(.error(timestamp: now(), message: "Switch to slot \(target.account.number) failed: \(error.localizedDescription)")))
+        }
+
+        return emitted
+    }
+
+    private func publish(_ event: AntigravityAutoEvent) async -> AntigravityAutoEvent {
+        await emit(event)
+        return event
+    }
+
+    private func saveState() {
+        try? AntigravityAtomicIO.writeJSON(state, to: vault.autoswitchStateURL)
+    }
+
+    private func emit(_ event: AntigravityAutoEvent) async {
+        for cont in subscribers.values {
+            cont.yield(event)
+        }
+        if let onEventHandler {
+            await onEventHandler(event)
+        }
+    }
+}

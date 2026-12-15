@@ -48,6 +48,40 @@ public enum TitleSeparator {
     }
 }
 
+public struct MenuBarEntry: Equatable, Sendable {
+    public var provider: ActiveProvider
+    public var accountKey: String
+    public var shortName: String
+    public var organization: String?
+    public var primaryFiveHour: Double?
+    public var primarySevenDay: Double?
+    public var secondaryFiveHour: Double?
+    public var secondarySevenDay: Double?
+    public var isActive: Bool
+
+    public init(
+        provider: ActiveProvider,
+        accountKey: String,
+        shortName: String,
+        organization: String? = nil,
+        primaryFiveHour: Double? = nil,
+        primarySevenDay: Double? = nil,
+        secondaryFiveHour: Double? = nil,
+        secondarySevenDay: Double? = nil,
+        isActive: Bool = false
+    ) {
+        self.provider = provider
+        self.accountKey = accountKey
+        self.shortName = shortName
+        self.organization = organization
+        self.primaryFiveHour = primaryFiveHour
+        self.primarySevenDay = primarySevenDay
+        self.secondaryFiveHour = secondaryFiveHour
+        self.secondarySevenDay = secondarySevenDay
+        self.isActive = isActive
+    }
+}
+
 public struct StatusTitle: Equatable, Sendable {
     public var logo: Bool
     public var text: String?
@@ -70,8 +104,50 @@ public struct StatusTitle: Equatable, Sendable {
         return StatusTitle(logo: items.logo || text == nil, text: text)
     }
 
+    /// Composes the status item across one or more visible multi-provider accounts.
+    /// Antigravity entries show Gemini by default and optionally append `3P` when
+    /// `showAntigravity3P` is true. Falls back to the logo whenever text is empty.
+    public static func composeMulti(_ items: MenuBarItems, entries: [MenuBarEntry],
+                                    showAntigravity3P: Bool = false,
+                                    separator: String = TitleSeparator.standard) -> StatusTitle {
+        var entryTexts: [String] = []
+        for entry in entries {
+            var parts: [String] = []
+            if items.account, !entry.shortName.isEmpty { parts.append(entry.shortName) }
+            if items.organization, let o = entry.organization, !o.isEmpty { parts.append(o) }
+            if entry.provider == .antigravity && showAntigravity3P && (items.fiveHour || items.sevenDay) {
+                var gParts: [String] = []
+                var tParts: [String] = []
+                if items.fiveHour {
+                    gParts.append(percentValue(entry.primaryFiveHour))
+                    tParts.append(percentValue(entry.secondaryFiveHour))
+                }
+                if items.sevenDay {
+                    gParts.append(percentValue(entry.primarySevenDay))
+                    tParts.append(percentValue(entry.secondarySevenDay))
+                }
+                let gText = "G " + gParts.joined(separator: "·")
+                let tText = "3P " + tParts.joined(separator: "·")
+                parts.append("\(gText) / \(tText)")
+            } else {
+                if items.fiveHour { parts.append(percentValue(entry.primaryFiveHour)) }
+                if items.sevenDay { parts.append(percentValue(entry.primarySevenDay)) }
+            }
+            if !parts.isEmpty {
+                entryTexts.append(parts.joined(separator: separator))
+            }
+        }
+        let joiner = separator == " " ? " · " : "  "
+        let text = entryTexts.isEmpty ? nil : entryTexts.joined(separator: joiner)
+        return StatusTitle(logo: items.logo || text == nil, text: text)
+    }
+
     private static func percent(_ w: UsageWindow?) -> String {
-        w?.pct.map(Format.percent) ?? "–"
+        percentValue(w?.pct)
+    }
+
+    private static func percentValue(_ v: Double?) -> String {
+        v.map(Format.percent) ?? "–"
     }
 }
 

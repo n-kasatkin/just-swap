@@ -1,0 +1,656 @@
+import Foundation
+import JustSwapCore
+import Observation
+
+/// Pages that replace the tab content inside the Antigravity provider view.
+enum AntigravityPage: String, Equatable {
+    case settings
+    case priorities
+    case unclaimed
+    case purge
+    case loginURL = "login-url"
+
+    var title: String {
+        switch self {
+        case .settings: return "Settings"
+        case .priorities: return "Priorities"
+        case .unclaimed: return "Unclaimed credentials"
+        case .purge: return "Remove all Antigravity data"
+        case .loginURL: return "Sign in via URL"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class AntigravityAppModel {
+    enum AutoStatus: Equatable {
+        case stopped
+        case starting
+        case watching
+        case error(String)
+    }
+
+    let vault: AntigravityVault
+    let cli: any AntigravityCLIProtocol
+    let usageService: AntigravityUsageService
+    let engine: AntigravityAutoSwitchEngine
+    @ObservationIgnored private let notifier = Notifier()
+    @ObservationIgnored private var timers: [Timer] = []
+    @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var loadInFlight = false
+    @ObservationIgnored private var reloadQueued = false
+    @ObservationIgnored private let noAutoswitch: Bool
+    @ObservationIgnored private let previewWindow: Bool
+
+    // Published state
+    var accounts: [AntigravityAccount] = []
+    var activeAccount: AntigravityAccount?
+    var settings: [ConfigSetting] = []
+    var antigravitySettings: AntigravitySettings = .defaults
+    var autoStatus: AutoStatus = .stopped
+    var autoEvents: [AntigravityAutoEvent] = []
+    var lastPollAt: Date?
+    var nextPollAt: Date?
+    var lastDecision: String?
+    var history: [AntigravitySwitchRecord] = []
+    var logLines: [String] = []
+    var parsedLogLines: [SwapLog.Line] = []
+    var unclaimed: [AntigravityUnclaimedEntry] = []
+    var loadedAt: Date?
+    var refreshing = false
+    var probingSlots: Set<Int> = []
+    var busySlots: Set<Int> = []
+    var listBusy = false
+    var refreshError: String?
+    var actionError: String?
+    var rowErrors: [Int: String] = [:]
+    var pageError: String?
+    var configError: String?
+    var notice: String?
+    var liveProcessWarning: String?
+    var driftedLiveEmail: String?
+    var page: AntigravityPage?
+    var tab: PopoverTab = .accounts
+    var noBrowserSession: AntigravityNoBrowserSession?
+    var geminiSamples: [String: [Double]] = [:]
+
+    var autoEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoEnabled, forKey: AppPrefs.antigravityAutoSwitchEnabled)
+            applyAutoEnabled()
+        }
+    }
+
+    var autoswitchAvailable: Bool { !noAutoswitch }
+
+    init(
+        vault: AntigravityVault = AntigravityVault(),
+        cli: any AntigravityCLIProtocol = AntigravityCLI()
+    ) {
+        AppPrefs.register()
+        MenuBarPrefs.register()
+        self.vault = vault
+        self.cli = cli
+        let service = AntigravityUsageService(vault: vault, cli: cli)
+        self.usageService = service
+        self.engine = AntigravityAutoSwitchEngine(vault: vault, usageService: service, cli: cli)
+        let opts = LaunchOptions.current
+        self.noAutoswitch = opts.noAutoswitch
+        self.previewWindow = opts.previewWindow
+        self.autoEnabled = UserDefaults.standard.bool(forKey: AppPrefs.antigravityAutoSwitchEnabled)
+        if let t = opts.tab { self.tab = t }
+        self.settings = antigravitySettings.toConfigSettings()
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        if !previewWindow {
+            notifier.requestAuthorization()
+        }
+        Task {
+            _ = try? await vault.recoverInterruptedProbeIfNeeded()
+            await reloadAll()
+            startEventSubscription()
+            applyAutoEnabled()
+        }
+        schedule(every: 30, tolerance: 5) { model in
+            await model.reload()
+        }
+        schedule(every: 1, tolerance: 0.5) { model in
+            model.checkWatchedFiles()
+        }
+    }
+
+    func shutdown() {
+        for t in timers { t.invalidate() }
+        timers.removeAll()
+        eventTask?.cancel()
+        eventTask = nil
+        noBrowserSession?.cancel()
+        noBrowserSession = nil
+        autoStatus = .stopped
+        let eng = engine
+        Task { await eng.stop() }
+    }
+
+    private func schedule(every interval: TimeInterval, tolerance: TimeInterval,
+                          _ action: @escaping @MainActor (AntigravityAppModel) async -> Void) {
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await action(self)
+            }
+        }
+        t.tolerance = tolerance
+        timers.append(t)
+    }
+
+    private func startEventSubscription() {
+        eventTask?.cancel()
+        let eng = engine
+        eventTask = Task { [weak self] in
+            let stream = await eng.eventStream()
+            for await event in stream {
+                guard !Task.isCancelled else { break }
+                await MainActor.run { [weak self] in
+                    self?.handle(event)
+                }
+            }
+        }
+    }
+
+    private func applyAutoEnabled() {
+        let eng = engine
+        if autoEnabled && autoswitchAvailable {
+            autoStatus = .starting
+            Task { await eng.start() }
+        } else {
+            autoStatus = .stopped
+            nextPollAt = nil
+            Task { await eng.stop() }
+        }
+    }
+
+    private func handle(_ event: AntigravityAutoEvent) {
+        autoEvents.insert(event, at: 0)
+        if autoEvents.count > 100 {
+            autoEvents.removeLast(autoEvents.count - 100)
+        }
+        switch event {
+        case .poll(let ts, _, _, _, _, _, _, _):
+            lastPollAt = ts
+            autoStatus = .watching
+            Task { await reload() }
+        case .sleep(_, _, let until):
+            nextPollAt = until
+            autoStatus = .watching
+        case .noSwitch(_, let reason, let detail):
+            lastDecision = detail.map { "\(reason) (\($0))" } ?? reason
+        case .deferred(_, let reason, let pids):
+            lastDecision = reason
+            if !pids.isEmpty {
+                liveProcessWarning = "Running agy session(s): PID \(pids.map(String.init).joined(separator: ", "))"
+            }
+        case .switched(_, let trigger, _, _, let toSlot, let toEmail, _):
+            lastDecision = "switched → #\(toSlot) (\(trigger))"
+            postNotification(for: event)
+            notice = "Auto-switched to #\(toSlot) (\(toEmail))"
+            Task { await reloadAll() }
+        case .quarantined, .allExhausted, .keychainDriftDetected:
+            postNotification(for: event)
+            Task { await reloadAll() }
+        case .unquarantined:
+            Task { await reload() }
+        case .error(_, let message):
+            autoStatus = .error(message)
+            lastDecision = message
+        }
+    }
+
+    private func postNotification(for event: AntigravityAutoEvent) {
+        guard let note = event.notification else { return }
+        let title: String
+        if note.title.hasPrefix("Antigravity: ") {
+            title = note.title
+        } else if note.title.hasPrefix("Antigravity ") {
+            title = "Antigravity: " + String(note.title.dropFirst("Antigravity ".count))
+        } else {
+            title = "Antigravity: \(note.title)"
+        }
+        notifier.post(title: title, body: note.body)
+    }
+
+    // MARK: - File Watcher & Reloading
+
+    private func watchedPaths() -> [String] {
+        [
+            vault.accountsURL.path,
+            vault.settingsURL.path,
+            vault.cacheDirectoryURL.appendingPathComponent("usage.json").path,
+            vault.switchesURL.path,
+            vault.logURL.path,
+        ]
+    }
+
+    private func checkWatchedFiles() {
+        let fm = FileManager.default
+        var changed = false
+        for path in watchedPaths() {
+            let mtime = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+            if watchedMtimes[path] != mtime {
+                watchedMtimes[path] = mtime
+                changed = true
+            }
+        }
+        if changed {
+            Task { await reloadAll() }
+        }
+    }
+
+    func reloadAll() async {
+        await reload()
+        await loadConfig()
+        reloadHistoryAndLog()
+        await loadUnclaimed()
+    }
+
+    func reload() async {
+        if loadInFlight {
+            reloadQueued = true
+            return
+        }
+        loadInFlight = true
+        defer {
+            loadInFlight = false
+            if reloadQueued {
+                reloadQueued = false
+                Task { await reload() }
+            }
+        }
+        do {
+            let roster = try await usageService.listAccounts()
+            applyRoster(roster)
+            refreshError = nil
+        } catch {
+            refreshError = error.localizedDescription
+        }
+    }
+
+    private func applyRoster(_ roster: AntigravityRoster) {
+        accounts = roster.accounts.sorted { $0.number < $1.number }
+        activeAccount = roster.activeAccount
+        driftedLiveEmail = roster.driftedLiveEmail
+        if !roster.runningAgyPIDs.isEmpty {
+            let pids = roster.runningAgyPIDs.map(String.init).joined(separator: ", ")
+            liveProcessWarning = "Active agy process detected (PID \(pids)). Switching may affect the running session."
+        } else {
+            liveProcessWarning = nil
+        }
+        loadedAt = Date()
+        recordSparklineSamples(from: accounts)
+    }
+
+    private func recordSparklineSamples(from accounts: [AntigravityAccount]) {
+        for acct in accounts {
+            if let pct = acct.displayUsage?.gemini.fiveHour?.usedPct {
+                let key = acct.email.lowercased()
+                var arr = geminiSamples[key] ?? []
+                if arr.last != pct {
+                    arr.append(pct)
+                    if arr.count > 48 { arr.removeFirst(arr.count - 48) }
+                    geminiSamples[key] = arr
+                }
+            }
+        }
+    }
+
+    func loadConfig() async {
+        do {
+            let loaded = try await vault.loadSettings()
+            antigravitySettings = loaded
+            settings = loaded.toConfigSettings()
+            configError = nil
+        } catch {
+            configError = error.localizedDescription
+        }
+    }
+
+    func reloadHistoryAndLog() {
+        history = vault.readSwitchHistory(limit: 100)
+        let parsed = vault.readLogLines(maxBytes: 256 * 1024)
+        parsedLogLines = parsed
+        logLines = parsed.map { line in
+            if let d = line.date {
+                return "\(Format.clock(d, seconds: true)) [\(line.level)] \(line.message)"
+            }
+            return line.message
+        }
+    }
+
+    func loadUnclaimed() async {
+        do {
+            unclaimed = try await vault.unclaimedEntries()
+        } catch {
+            pageError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Navigation & Helpers
+
+    func open(_ next: AntigravityPage?) {
+        if page == .loginURL && next != .loginURL {
+            noBrowserSession?.cancel()
+            noBrowserSession = nil
+        }
+        pageError = nil
+        page = next
+    }
+
+    var generalSettings: [ConfigSetting] {
+        settings.filter { $0.section != SettingsLayout.autoswitchSection }
+    }
+
+    var autoswitchSettings: [ConfigSetting] {
+        SettingsLayout.autoswitch(settings)
+    }
+
+    func setting(_ key: String) -> ConfigSetting? {
+        settings.first { $0.key == key }
+    }
+
+    func fiveHourLine(_ account: AntigravityAccount? = nil) -> Double {
+        account?.threshold ?? antigravitySettings.threshold
+    }
+
+    func sevenDayLine(_ account: AntigravityAccount? = nil) -> Double {
+        antigravitySettings.weeklyThreshold ?? account?.threshold ?? antigravitySettings.threshold
+    }
+
+    func sparkline(for account: AntigravityAccount) -> [Double] {
+        geminiSamples[account.email.lowercased()] ?? []
+    }
+
+    func label(forSlot number: Int?) -> String {
+        guard let number else { return "—" }
+        if let acct = accounts.first(where: { $0.number == number }) {
+            return "#\(number) · \(acct.shortName)"
+        }
+        return "#\(number)"
+    }
+
+    var statusTone: SlotHealth.Tone {
+        guard let active = activeAccount else { return .neutral }
+        return active.health(for: antigravitySettings.pool).tone
+    }
+
+    // MARK: - Refresh Actions
+
+    func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        refreshError = nil
+        actionError = nil
+        defer { refreshing = false }
+        let ignoreDisabled = UserDefaults.standard.bool(forKey: AppPrefs.ignoreDisabled)
+        do {
+            let roster = try await usageService.refreshAll(ignoreDisabled: ignoreDisabled, force: true)
+            applyRoster(roster)
+            reloadHistoryAndLog()
+        } catch {
+            refreshError = error.localizedDescription
+        }
+    }
+
+    func refreshSlot(_ slot: Int) async {
+        guard !probingSlots.contains(slot) else { return }
+        probingSlots.insert(slot)
+        rowErrors[slot] = nil
+        defer { probingSlots.remove(slot) }
+        do {
+            _ = try await usageService.refreshSlot(slot, force: true)
+            await reload()
+            reloadHistoryAndLog()
+        } catch {
+            rowErrors[slot] = error.localizedDescription
+        }
+    }
+
+    // MARK: - Account Lifecycle Actions
+
+    func addCurrent() async {
+        await runListAction(successNotice: "Added the current Antigravity account") {
+            _ = try await self.vault.addCurrent()
+        }
+    }
+
+    func signInInteractive() async {
+        await runListAction(successNotice: "Signed in and captured Antigravity account") {
+            try await self.cli.loginInteractive()
+            _ = try await self.vault.captureLoggedInAccount()
+        }
+    }
+
+    func startSignInNoBrowser() async {
+        guard !listBusy else { return }
+        listBusy = true
+        pageError = nil
+        actionError = nil
+        defer { listBusy = false }
+        do {
+            noBrowserSession?.cancel()
+            let session = try await cli.startLoginNoBrowser()
+            noBrowserSession = session
+            open(.loginURL)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    func completeSignInNoBrowser(code: String) async -> Bool {
+        guard let session = noBrowserSession else {
+            pageError = "No active login session"
+            return false
+        }
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pageError = "Paste the authorization code or redirect URL"
+            return false
+        }
+        listBusy = true
+        pageError = nil
+        defer {
+            listBusy = false
+            noBrowserSession = nil
+        }
+        do {
+            _ = try await session.submitCode(trimmed)
+            let captured = try await vault.captureLoggedInAccount()
+            notice = "Added \(captured.shortName) as slot \(captured.number)"
+            open(nil)
+            tab = .accounts
+            await reloadAll()
+            return true
+        } catch {
+            pageError = error.localizedDescription
+            return false
+        }
+    }
+
+    func cancelSignInNoBrowser() {
+        noBrowserSession?.cancel()
+        noBrowserSession = nil
+        if page == .loginURL { open(nil) }
+    }
+
+    func reauthenticate(slot: Int) async {
+        await runSlotAction(slot) {
+            try await self.cli.loginInteractive()
+            _ = try await self.vault.captureLoggedInAccount(expectedSlot: slot)
+            self.notice = "Re-authenticated slot \(slot)"
+        }
+    }
+
+    func switchTo(slot: Int) async {
+        await runSlotAction(slot) {
+            let res = try await self.vault.switchTo(slot: slot, trigger: nil)
+            if !res.warnings.isEmpty {
+                self.notice = res.warnings.joined(separator: " · ")
+            }
+        }
+    }
+
+    func setAlias(slot: Int, alias: String?) async {
+        await runSlotAction(slot) {
+            try await self.vault.setAlias(slot: slot, alias: alias)
+        }
+    }
+
+    func setThreshold(slot: Int, pct: Double?) async {
+        await runSlotAction(slot) {
+            try await self.vault.setThreshold(slot: slot, pct: pct)
+        }
+    }
+
+    func setPriority(slot: Int, tier: Int?) async {
+        await runSlotAction(slot) {
+            try await self.vault.setPriority(slot: slot, tier: tier)
+        }
+    }
+
+    func setDisabled(slot: Int, disabled: Bool) async {
+        await runSlotAction(slot) {
+            try await self.vault.setDisabled(slot: slot, disabled: disabled)
+        }
+    }
+
+    func swap(a: Int, b: Int) async {
+        await runListAction(successNotice: nil) {
+            try await self.vault.swap(a: a, b: b)
+        }
+    }
+
+    func move(from: Int, to: Int) async {
+        await runListAction(successNotice: nil) {
+            try await self.vault.move(from: from, to: to)
+        }
+    }
+
+    func remove(slot: Int) async {
+        await runSlotAction(slot) {
+            try await self.vault.remove(slot: slot)
+        }
+    }
+
+    func exportJSON(to url: URL) async {
+        await runListAction(successNotice: "Exported to \(url.lastPathComponent)") {
+            try await self.vault.exportJSON(to: url)
+        }
+    }
+
+    func importJSON(from url: URL) async {
+        guard !listBusy else { return }
+        listBusy = true
+        pageError = nil
+        actionError = nil
+        defer { listBusy = false }
+        do {
+            let count = try await vault.importJSON(from: url, overwrite: false)
+            notice = "Imported \(count) account(s) from \(url.lastPathComponent)"
+            await reloadAll()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    func purgeUnclaimed(id: String) async {
+        guard !listBusy else { return }
+        listBusy = true
+        pageError = nil
+        defer { listBusy = false }
+        do {
+            try await vault.purgeUnclaimed(id: id)
+            await loadUnclaimed()
+            await reload()
+        } catch {
+            pageError = error.localizedDescription
+        }
+    }
+
+    func purgeAll() async -> Bool {
+        guard !listBusy else { return false }
+        listBusy = true
+        pageError = nil
+        defer { listBusy = false }
+        do {
+            try await vault.purgeAll()
+            await usageService.store.clearAll()
+            geminiSamples.removeAll()
+            notice = "Removed all Antigravity data"
+            await reloadAll()
+            return true
+        } catch {
+            pageError = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - Config Actions
+
+    func setConfig(key: String, value: String) async {
+        do {
+            let updated = try await vault.setSetting(key: key, value: value)
+            antigravitySettings = updated
+            settings = updated.toConfigSettings()
+            configError = nil
+            await engine.wake()
+        } catch {
+            configError = error.localizedDescription
+        }
+    }
+
+    func unsetConfig(key: String) async {
+        do {
+            let updated = try await vault.unsetSetting(key: key)
+            antigravitySettings = updated
+            settings = updated.toConfigSettings()
+            configError = nil
+            await engine.wake()
+        } catch {
+            configError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Action Runners
+
+    private func runSlotAction(_ slot: Int, _ body: () async throws -> Void) async {
+        guard !busySlots.contains(slot), !listBusy else { return }
+        busySlots.insert(slot)
+        rowErrors[slot] = nil
+        actionError = nil
+        defer { busySlots.remove(slot) }
+        do {
+            try await body()
+            await reloadAll()
+        } catch {
+            rowErrors[slot] = error.localizedDescription
+        }
+    }
+
+    private func runListAction(successNotice: String?, _ body: () async throws -> Void) async {
+        guard !listBusy else { return }
+        listBusy = true
+        pageError = nil
+        actionError = nil
+        defer { listBusy = false }
+        do {
+            try await body()
+            if let successNotice { notice = successNotice }
+            await reloadAll()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+}

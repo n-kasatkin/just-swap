@@ -1,0 +1,122 @@
+import Foundation
+import Testing
+@testable import JustSwapCore
+
+private final class AntigravityTestBundleToken {}
+
+private func antigravityFixture(_ name: String) throws -> Data {
+    let bundle = Bundle(for: AntigravityTestBundleToken.self)
+    let url = try #require(bundle.url(forResource: name, withExtension: nil, subdirectory: "Fixtures"))
+    return try Data(contentsOf: url)
+}
+
+@Suite("Antigravity parsing & pace math")
+struct AntigravityParsingTests {
+    @Test func goKeyringBase64RoundTripAndPlainJSON() throws {
+        let json = """
+        {
+          "token": {
+            "access_token": "ya29.test-access",
+            "token_type": "Bearer",
+            "refresh_token": "1//test-refresh-secret",
+            "expiry": "2026-12-15T12:00:00Z"
+          },
+          "auth_method": "oauth",
+          "unified": true,
+          "id_token_email": "alice@example.com"
+        }
+        """
+        let rawEncoded = AntigravityCredentialPayload.goKeyringPrefix + Data(json.utf8).base64EncodedString()
+        let decoded = try AntigravityCredentialPayload.decode(raw: rawEncoded)
+
+        #expect(decoded.email == "alice@example.com")
+        #expect(decoded.token.tokenType == "Bearer")
+        #expect(decoded.expiryDate == AntigravityISO8601.parse("2026-12-15T12:00:00Z"))
+        #expect(decoded.refreshTokenFingerprint == AntigravityCredentialPayload.sha256Hex("1//test-refresh-secret"))
+        #expect(decoded.refreshTokenFingerprint.count == 64)
+        #expect(decoded.encodedForKeychain() == rawEncoded)
+        // Secrets must never appear in string descriptions.
+        #expect(!decoded.description.contains("test-refresh-secret"))
+        #expect(!decoded.description.contains("test-access"))
+
+        // Plain JSON input also decodes and re-encodes with go-keyring-base64 prefix.
+        let fromPlain = try AntigravityCredentialPayload.decode(raw: json)
+        #expect(fromPlain.email == "alice@example.com")
+        #expect(fromPlain.encodedForKeychain().hasPrefix(AntigravityCredentialPayload.goKeyringPrefix))
+        let redecoded = try AntigravityCredentialPayload.decode(raw: fromPlain.encodedForKeychain())
+        #expect(redecoded.refreshTokenFingerprint == decoded.refreshTokenFingerprint)
+    }
+
+    @Test func invalidCredentialRejected() {
+        #expect(throws: AntigravityError.self) {
+            _ = try AntigravityCredentialPayload.decode(raw: "go-keyring-base64:!!!not-base64!!!")
+        }
+        let missingEmail = #"{"token":{"access_token":"a","token_type":"Bearer","refresh_token":"r"}}"#
+        #expect(throws: AntigravityError.self) {
+            _ = try AntigravityCredentialPayload.decode(raw: missingEmail)
+        }
+        #expect(throws: AntigravityError.self) {
+            _ = try AntigravityCredentialPayload.decode(raw: "plain garbage")
+        }
+    }
+
+    @Test func decodesVerifiedUsageFixture() throws {
+        let data = try antigravityFixture("antigravity-usage.json")
+        // Fixed reference time: 3 days before 2026-12-21T11:45:43Z -> 4 days elapsed (~57.1% expected).
+        let now = try #require(AntigravityISO8601.parse("2026-12-18T11:45:43Z"))
+        let usage = try AntigravityCLI.parseUsageJSON(data, now: now)
+
+        let gWeekly = try #require(usage.gemini.weekly)
+        let g5h = try #require(usage.gemini.fiveHour)
+        let tpWeekly = try #require(usage.thirdParty.weekly)
+        let tp5h = try #require(usage.thirdParty.fiveHour)
+
+        #expect(gWeekly.id == "gemini-weekly")
+        #expect(gWeekly.window == "weekly")
+        #expect(abs(gWeekly.usedPct - (1.0 - 0.778339147567749) * 100.0) < 0.0001)
+        #expect(gWeekly.resetAt == AntigravityISO8601.parse("2026-12-21T11:45:43Z"))
+        #expect(gWeekly.expectedPct != nil)
+        #expect(gWeekly.aheadOfPace == false)
+        #expect(gWeekly.willLastToReset == true)
+
+        #expect(g5h.id == "gemini-5h")
+        #expect(g5h.window == "5h")
+        #expect(abs(g5h.usedPct - (1.0 - 0.7574902772903442) * 100.0) < 0.0001)
+        #expect(g5h.resetAt == AntigravityISO8601.parse("2026-12-14T21:45:43Z"))
+
+        #expect(tpWeekly.usedPct == 0.0)
+        #expect(tpWeekly.resetAt == nil)
+        #expect(tp5h.usedPct == 0.0)
+        #expect(tp5h.resetAt == nil)
+    }
+
+    @Test func rejectsMalformedUsageJSON() {
+        #expect(throws: AntigravityError.self) {
+            _ = try AntigravityCLI.parseUsageJSON(Data("{bad json".utf8))
+        }
+        let errStatus = Data(#"{"status":"ERROR","error":"token expired","command":{"name":"usage"}}"#.utf8)
+        #expect(throws: AntigravityError.self) {
+            _ = try AntigravityCLI.parseUsageJSON(errStatus)
+        }
+    }
+
+    @Test func parsesLoginStatusOutput() {
+        #expect(AntigravityCLI.parseLoginStatus("Signed in as dev@example.com (Google OAuth).\n") == "dev@example.com")
+        #expect(AntigravityCLI.parseLoginStatus("Not signed in.\n") == nil)
+    }
+
+    @Test func weeklyPaceComputesAheadAndSuppressesEarlyCycle() throws {
+        let resetAt = try #require(AntigravityISO8601.parse("2026-12-21T00:00:00Z"))
+        // 3.5 days elapsed (50% of week), 75% used -> +25% ahead of pace -> will not last to reset.
+        let midWeek = resetAt.addingTimeInterval(-3.5 * 86400)
+        let pace = try #require(WeeklyPaceCalculator.compute(usedPct: 75.0, resetAt: resetAt, fetchedAt: midWeek))
+        #expect(abs(pace.expectedPct - 50.0) < 0.1)
+        #expect(pace.aheadOfPace == true)
+        #expect(pace.willLastToReset == false)
+        #expect(pace.projectedExhaustionAt != nil)
+
+        // Only 6 hours elapsed (< 24h suppression window) -> returns nil.
+        let earlyWeek = resetAt.addingTimeInterval(-(7 * 86400 - 6 * 3600))
+        #expect(WeeklyPaceCalculator.compute(usedPct: 40.0, resetAt: resetAt, fetchedAt: earlyWeek) == nil)
+    }
+}

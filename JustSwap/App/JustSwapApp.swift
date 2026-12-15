@@ -4,13 +4,16 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor let model = AppModel()
+    @MainActor let antigravity = AntigravityAppModel()
     private var previewWindow: NSWindow?
     private var reopenWindow: NSWindow?
     private var signalSources: [DispatchSourceSignal] = []
 
     @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
+        applyProviderLaunchArgument()
         installTerminationSignals()
         model.start()
+        antigravity.start()
         if model.options.previewWindow {
             showPreviewWindow()
         } else if !UserDefaults.standard.bool(forKey: "loginItemDefaultApplied") {
@@ -20,10 +23,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @MainActor private func applyProviderLaunchArgument() {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--provider"), idx + 1 < args.count,
+           let provider = ActiveProvider(rawValue: args[idx + 1].lowercased()) {
+            UserDefaults.standard.set(provider.rawValue, forKey: AppPrefs.selectedProvider)
+        }
+    }
+
     /// Development: the popover content in an ordinary, capturable window;
     /// prints its window number for `screencapture -l`.
     @MainActor private func showPreviewWindow() {
-        let w = Self.popoverWindow(model: model)
+        let w = Self.popoverWindow(model: model, antigravity: antigravity)
         w.title = "just swap"
         w.styleMask = [.titled, .closable, .fullSizeContentView]
         w.titleVisibility = .hidden
@@ -64,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func showReopenWindow() {
         if reopenWindow == nil {
-            let w = Self.popoverWindow(model: model)
+            let w = Self.popoverWindow(model: model, antigravity: antigravity)
             w.title = "just swap"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
@@ -82,10 +93,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// height on every `fit` call and whenever that height changes (a row
     /// opens, a page swaps). The content is sized from its ideal height
     /// (`PopoverView`), so the resize cannot change it again.
-    @MainActor private static func popoverWindow(model: AppModel) -> NSWindow {
+    @MainActor private static func popoverWindow(model: AppModel, antigravity: AntigravityAppModel) -> NSWindow {
         let measured = MeasuredHeight()
         // The height goes to a plain object: reading it never invalidates the view.
-        let host = NSHostingView(rootView: AnyView(PopoverView(model: model)
+        let host = NSHostingView(rootView: AnyView(PopoverView(model: model, antigravity: antigravity)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured.height = $0 }
             .frame(maxHeight: .infinity, alignment: .top)
             .background(Theme.background)))
@@ -121,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor func applicationWillTerminate(_ notification: Notification) {
         model.shutdown()
+        antigravity.shutdown()
     }
 }
 
@@ -144,9 +156,9 @@ struct JustSwapApp: App {
 
     var body: some Scene {
         MenuBarExtra(isInserted: iconShown) {
-            PopoverView(model: delegate.model)
+            PopoverView(model: delegate.model, antigravity: delegate.antigravity)
         } label: {
-            StatusLabel(model: delegate.model)
+            StatusLabel(model: delegate.model, antigravity: delegate.antigravity)
         }
         .menuBarExtraStyle(.window)
     }
@@ -155,6 +167,7 @@ struct JustSwapApp: App {
 /// Status item: the logo and the parts picked in Settings > Menu bar.
 struct StatusLabel: View {
     let model: AppModel
+    let antigravity: AntigravityAppModel
     @AppStorage(MenuBarPrefs.logo) private var logo = true
     @AppStorage(MenuBarPrefs.account) private var account = false
     @AppStorage(MenuBarPrefs.organization) private var organization = false
@@ -162,6 +175,11 @@ struct StatusLabel: View {
     @AppStorage(MenuBarPrefs.sevenDay) private var sevenDay = false
     @AppStorage(MenuBarPrefs.separator) private var separator = TitleSeparator.standard
     @AppStorage(MenuBarPrefs.customSeparator) private var customSeparator = ""
+    @AppStorage(MenuBarPrefs.followActiveClaude) private var followActiveClaude = true
+    @AppStorage(MenuBarPrefs.followActiveAntigravity) private var followActiveAntigravity = true
+    @AppStorage(MenuBarPrefs.pinnedAccounts) private var pinnedJSON = "[]"
+    @AppStorage(MenuBarPrefs.hiddenAccounts) private var hiddenJSON = "[]"
+    @AppStorage(MenuBarPrefs.antigravityShow3P) private var showAntigravity3P = false
     private static let glyph = LogoArt.templateImage()
 
     var body: some View {
@@ -175,9 +193,44 @@ struct StatusLabel: View {
     private var title: StatusTitle {
         let items = MenuBarItems(logo: logo, account: account, organization: organization,
                                  fiveHour: fiveHour, sevenDay: sevenDay)
-        let row = model.activeAccount
-        return StatusTitle.compose(items, account: row.map(model.shortName), organization: row.flatMap(model.organization),
-                                   usage: row?.displayUsage, hasActive: row != nil,
-                                   separator: TitleSeparator.resolve(choice: separator, custom: customSeparator))
+        let vis = MenuBarAccountVisibility(pinnedJSON: pinnedJSON, hiddenJSON: hiddenJSON)
+        var entries: [MenuBarEntry] = []
+
+        for row in (model.list?.accounts ?? []).sorted(by: { $0.number < $1.number }) {
+            let key = MenuBarAccountVisibility.key(provider: .claude, email: row.email)
+            guard vis.isVisible(key: key, isActive: row.active, followActive: followActiveClaude) else { continue }
+            entries.append(MenuBarEntry(
+                provider: .claude,
+                accountKey: key,
+                shortName: model.shortName(row),
+                organization: model.organization(row),
+                primaryFiveHour: row.displayUsage?.fiveHour?.pct,
+                primarySevenDay: row.displayUsage?.sevenDay?.pct,
+                isActive: row.active
+            ))
+        }
+
+        for acct in antigravity.accounts.sorted(by: { $0.number < $1.number }) {
+            let key = MenuBarAccountVisibility.key(provider: .antigravity, email: acct.email)
+            guard vis.isVisible(key: key, isActive: acct.active, followActive: followActiveAntigravity) else { continue }
+            entries.append(MenuBarEntry(
+                provider: .antigravity,
+                accountKey: key,
+                shortName: acct.shortName,
+                organization: nil,
+                primaryFiveHour: acct.displayUsage?.gemini.fiveHour?.usedPct,
+                primarySevenDay: acct.displayUsage?.gemini.weekly?.usedPct,
+                secondaryFiveHour: acct.displayUsage?.thirdParty.fiveHour?.usedPct,
+                secondarySevenDay: acct.displayUsage?.thirdParty.weekly?.usedPct,
+                isActive: acct.active
+            ))
+        }
+
+        return StatusTitle.composeMulti(
+            items,
+            entries: entries,
+            showAntigravity3P: showAntigravity3P,
+            separator: TitleSeparator.resolve(choice: separator, custom: customSeparator)
+        )
     }
 }

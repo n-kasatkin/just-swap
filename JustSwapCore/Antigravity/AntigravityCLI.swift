@@ -1,0 +1,544 @@
+import Darwin
+import Foundation
+
+// MARK: - No-Browser Login Session
+
+public struct AntigravityNoBrowserSession: Sendable {
+    public let authURL: URL?
+    public let initialOutput: String
+    private let submitHandler: @Sendable (String) async throws -> String
+    private let cancelHandler: @Sendable () -> Void
+
+    public init(
+        authURL: URL?,
+        initialOutput: String,
+        submitCode: @escaping @Sendable (String) async throws -> String,
+        cancel: @escaping @Sendable () -> Void
+    ) {
+        self.authURL = authURL
+        self.initialOutput = initialOutput
+        self.submitHandler = submitCode
+        self.cancelHandler = cancel
+    }
+
+    public func submitCode(_ codeOrRedirectURL: String) async throws -> String {
+        try await submitHandler(codeOrRedirectURL)
+    }
+
+    public func cancel() {
+        cancelHandler()
+    }
+}
+
+// MARK: - CLI Protocol
+
+public protocol AntigravityCLIProtocol: Sendable {
+    func usageJSON() async throws -> AntigravityUsage
+    func loginStatus() async throws -> String?
+    func loginInteractive() async throws
+    func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession
+    func runningAgyPIDs() -> [Int32]
+}
+
+// MARK: - Process Scanner
+
+public enum AntigravityProcessScanner {
+    /// Inspects active macOS processes via `/bin/ps` and returns PIDs of running
+    /// interactive `agy` sessions, excluding short-lived helper probes (`agy usage`,
+    /// `agy login --status`, `agy --version`, `agy --help`) and any caller-excluded PIDs.
+    public static func runningAgyPIDs(excludingPIDs: Set<Int32> = []) -> [Int32] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-eo", "pid=,comm=,args="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self)
+        return parsePSOutput(text, excludingPIDs: excludingPIDs)
+    }
+
+    public static func parsePSOutput(_ output: String, excludingPIDs: Set<Int32> = []) -> [Int32] {
+        let selfPID = getpid()
+        var pids: [Int32] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard parts.count >= 2, let pid = Int32(parts[0]) else { continue }
+            if pid == selfPID || excludingPIDs.contains(pid) { continue }
+
+            let comm = String(parts[1])
+            let args = parts.count >= 3 ? String(parts[2]) : comm
+            let commBase = URL(fileURLWithPath: comm).lastPathComponent
+            let argTokens = args.split(whereSeparator: \.isWhitespace).map(String.init)
+            let argv0Base = argTokens.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+
+            guard commBase == "agy" || argv0Base == "agy" else { continue }
+
+            // Ignore our own non-interactive probes and metadata queries.
+            let subargs = Array(argTokens.dropFirst())
+            if isProbeOrMetadataInvocation(subargs) {
+                continue
+            }
+            pids.append(pid)
+        }
+        return pids.sorted()
+    }
+
+    private static func isProbeOrMetadataInvocation(_ subargs: [String]) -> Bool {
+        guard let first = subargs.first else { return false }
+        if first == "usage" && subargs.contains("--json") { return true }
+        if first == "login" && subargs.contains("--status") { return true }
+        if first == "--version" || first == "-v" || first == "version" || first == "--help" || first == "-h" {
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - Live CLI Implementation
+
+public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
+    private let explicitBinaryURL: URL?
+    private let environment: [String: String]
+    private let homeDirectory: URL
+    private let defaults: UserDefaults
+    private let activePIDsLock = NSLock()
+    private var activeHelperPIDs: Set<Int32> = []
+
+    public init(
+        binaryURL: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        defaults: UserDefaults = .standard
+    ) {
+        self.explicitBinaryURL = binaryURL
+        var env = CoreEnvironment.make(from: environment, home: homeDirectory.path)
+        let agyBin = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/bin").path
+        let existingPath = env["PATH"] ?? ""
+        if !existingPath.split(separator: ":").contains(Substring(agyBin)) {
+            env["PATH"] = agyBin + (existingPath.isEmpty ? "" : ":" + existingPath)
+        }
+        if let override = environment["AGY_PATH"] {
+            env["AGY_PATH"] = override
+        }
+        self.environment = env
+        self.homeDirectory = homeDirectory
+        self.defaults = defaults
+    }
+
+    public func resolveExecutable() throws -> URL {
+        if let explicitBinaryURL {
+            guard FileManager.default.isExecutableFile(atPath: explicitBinaryURL.path) else {
+                throw AntigravityError.cliNotFound(explicitBinaryURL.path)
+            }
+            return explicitBinaryURL
+        }
+        if let override = defaults.string(forKey: "AGY_PATH") ?? environment["AGY_PATH"], !override.isEmpty {
+            let expanded = (override as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            if FileManager.default.isExecutableFile(atPath: url.path) {
+                return url
+            }
+            throw AntigravityError.cliNotFound("AGY_PATH points to non-executable path: \(expanded)")
+        }
+        let searchDirs = [
+            homeDirectory.appendingPathComponent(".gemini/antigravity-cli/bin").path,
+            homeDirectory.appendingPathComponent(".local/bin").path,
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ] + (environment["PATH"]?.split(separator: ":").map(String.init) ?? [])
+
+        var seen: Set<String> = []
+        for dir in searchDirs where !dir.isEmpty && seen.insert(dir).inserted {
+            let candidate = URL(fileURLWithPath: dir).appendingPathComponent("agy")
+            if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        throw AntigravityError.cliNotFound("Searched PATH, ~/.gemini/antigravity-cli/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin")
+    }
+
+    public func usageJSON() async throws -> AntigravityUsage {
+        let exe = try resolveExecutable()
+        let result = try await run(exe, ["usage", "--json"], timeout: 30)
+        guard result.status == 0 else {
+            let msg = Self.extractErrorMessage(result)
+            throw AntigravityError.cliFailed(status: result.status, message: msg)
+        }
+        return try Self.parseUsageJSON(result.stdout, now: Date())
+    }
+
+    public func loginStatus() async throws -> String? {
+        let exe = try resolveExecutable()
+        let result = try await run(exe, ["login", "--status"], timeout: 15)
+        let stdout = String(decoding: result.stdout, as: UTF8.self)
+        if result.status == 0 {
+            return Self.parseLoginStatus(stdout)
+        }
+        if result.status == 1 {
+            return nil
+        }
+        throw AntigravityError.cliFailed(status: result.status, message: Self.extractErrorMessage(result))
+    }
+
+    public func loginInteractive() async throws {
+        let exe = try resolveExecutable()
+        let result = try await run(exe, ["login"], timeout: 300)
+        guard result.status == 0 else {
+            throw AntigravityError.cliFailed(status: result.status, message: Self.extractErrorMessage(result))
+        }
+    }
+
+    public func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession {
+        let exe = try resolveExecutable()
+        let process = Process()
+        process.executableURL = exe
+        process.arguments = ["login", "--no-browser"]
+        process.environment = environment
+        process.currentDirectoryURL = homeDirectory
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
+            throw AntigravityError.cliLaunch(error.localizedDescription)
+        }
+
+        let pid = process.processIdentifier
+        trackPID(pid)
+
+        let collector = OutputCollector()
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.append(chunk)
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.append(chunk)
+            }
+        }
+
+        let untrack: @Sendable () -> Void = { [weak self] in
+            self?.untrackPID(pid)
+        }
+        let cleanup: @Sendable () -> Void = {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            if process.isRunning {
+                process.terminate()
+            }
+            untrack()
+        }
+
+        // Wait up to 8 seconds for the OAuth authorization URL to appear.
+        let deadline = Date().addingTimeInterval(8.0)
+        var detectedURL: URL?
+        do {
+            try await withTaskCancellationHandler {
+                while Date() < deadline {
+                    try Task.checkCancellation()
+                    let text = collector.snapshot()
+                    if let url = Self.extractAuthURL(from: text) {
+                        detectedURL = url
+                        break
+                    }
+                    if !process.isRunning { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            } onCancel: {
+                cleanup()
+            }
+        } catch {
+            cleanup()
+            throw error
+        }
+
+        let initialOutput = collector.snapshot()
+
+        return AntigravityNoBrowserSession(
+            authURL: detectedURL,
+            initialOutput: initialOutput,
+            submitCode: { code in
+                try await withCheckedThrowingContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let line = code.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+                        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                        try? inPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
+                        try? inPipe.fileHandleForWriting.close()
+
+                        let timeoutItem = DispatchWorkItem {
+                            if process.isRunning {
+                                process.terminate()
+                            }
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timeoutItem)
+                        process.waitUntilExit()
+                        timeoutItem.cancel()
+                        outPipe.fileHandleForReading.readabilityHandler = nil
+                        errPipe.fileHandleForReading.readabilityHandler = nil
+                        untrack()
+
+                        let out = collector.snapshot()
+                        if process.terminationStatus == 0 {
+                            cont.resume(returning: out)
+                        } else {
+                            let msg = out.split(whereSeparator: \.isNewline).last.map(String.init)
+                                ?? "agy login --no-browser failed (rc=\(process.terminationStatus))"
+                            cont.resume(throwing: AntigravityError.cliFailed(status: process.terminationStatus, message: msg))
+                        }
+                    }
+                }
+            },
+            cancel: cleanup
+        )
+    }
+
+    public func runningAgyPIDs() -> [Int32] {
+        activePIDsLock.lock()
+        let excluded = activeHelperPIDs
+        activePIDsLock.unlock()
+        return AntigravityProcessScanner.runningAgyPIDs(excludingPIDs: excluded)
+    }
+
+    private func trackPID(_ pid: Int32) {
+        activePIDsLock.lock()
+        activeHelperPIDs.insert(pid)
+        activePIDsLock.unlock()
+    }
+
+    private func untrackPID(_ pid: Int32) {
+        activePIDsLock.lock()
+        activeHelperPIDs.remove(pid)
+        activePIDsLock.unlock()
+    }
+
+    private func run(_ exe: URL, _ args: [String], timeout: TimeInterval) async throws -> ProcessResult {
+        do {
+            return try await ProcessRunner.run(exe, args, environment: environment, timeout: timeout)
+        } catch let err as CoreError {
+            switch err {
+            case .launch(let m): throw AntigravityError.cliLaunch(m)
+            case .timeout(let s): throw AntigravityError.cliTimeout(seconds: s)
+            case .failed(let rc, let m, _): throw AntigravityError.cliFailed(status: rc, message: m)
+            case .decode(let m): throw AntigravityError.invalidUsagePayload(m)
+            }
+        }
+    }
+
+    private static func extractErrorMessage(_ result: ProcessResult) -> String {
+        let stderr = result.stderrText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty }
+        if let stderr { return stderr }
+        let stdout = String(decoding: result.stdout, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty }
+        return stdout ?? "exit status \(result.status)"
+    }
+
+    private static func extractAuthURL(from text: String) -> URL? {
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            let candidate = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>()[].,;"))
+            if candidate.hasPrefix("https://") || candidate.hasPrefix("http://"),
+               let url = URL(string: candidate) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Verified Phase 0 Parsers
+
+    private struct RawUsageEnvelope: Decodable {
+        var status: String?
+        var error: String?
+        var command: RawCommand?
+    }
+
+    private struct RawCommand: Decodable {
+        var name: String?
+        var data: RawUsageData?
+    }
+
+    private struct RawUsageData: Decodable {
+        var description: String?
+        var groups: [RawGroup]?
+    }
+
+    private struct RawGroup: Decodable {
+        var name: String
+        var description: String?
+        var buckets: [RawBucket]
+    }
+
+    private struct RawBucket: Decodable {
+        var id: String
+        var name: String?
+        var description: String?
+        var window: String
+        var remainingFraction: Double
+        var resetTime: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case name
+            case description
+            case window
+            case remainingFraction = "remaining_fraction"
+            case resetTime = "reset_time"
+        }
+    }
+
+    /// Parses verified `agy usage --json` output into `AntigravityUsage` with 7-day pace computed.
+    public static func parseUsageJSON(_ data: Data, now: Date = Date()) throws -> AntigravityUsage {
+        guard !data.isEmpty else {
+            throw AntigravityError.invalidUsagePayload("Empty stdout from agy usage --json")
+        }
+        let envelope: RawUsageEnvelope
+        do {
+            envelope = try JSONDecoder().decode(RawUsageEnvelope.self, from: data)
+        } catch {
+            throw AntigravityError.invalidUsagePayload("Malformed JSON: \(error.localizedDescription)")
+        }
+
+        if let status = envelope.status, status.uppercased() != "SUCCESS" {
+            let reason = envelope.error ?? "status=\(status)"
+            throw AntigravityError.invalidUsagePayload("Non-success response: \(reason)")
+        }
+
+        guard let groups = envelope.command?.data?.groups, !groups.isEmpty else {
+            throw AntigravityError.invalidUsagePayload("Missing command.data.groups in agy usage response")
+        }
+
+        var geminiPool = AntigravityPoolUsage()
+        var thirdPartyPool = AntigravityPoolUsage()
+
+        for group in groups {
+            let groupKind = classifyGroup(group)
+            for raw in group.buckets {
+                let bucket = AntigravityQuotaBucket(
+                    id: raw.id,
+                    name: raw.name,
+                    window: normalizeWindow(raw.window),
+                    remainingFraction: raw.remainingFraction,
+                    resetAt: raw.resetTime.flatMap(AntigravityISO8601.parse)
+                )
+                let targetKind = classifyBucket(raw, fallback: groupKind)
+                switch targetKind {
+                case .gemini:
+                    if bucket.isFiveHour {
+                        geminiPool.fiveHour = bucket
+                    } else if bucket.isWeekly {
+                        geminiPool.weekly = bucket
+                    }
+                case .thirdParty:
+                    if bucket.isFiveHour {
+                        thirdPartyPool.fiveHour = bucket
+                    } else if bucket.isWeekly {
+                        thirdPartyPool.weekly = bucket
+                    }
+                }
+            }
+        }
+
+        guard geminiPool.hasAnyReading || thirdPartyPool.hasAnyReading else {
+            throw AntigravityError.invalidUsagePayload("No recognized quota buckets found in command.data.groups")
+        }
+
+        return AntigravityUsage(
+            gemini: geminiPool,
+            thirdParty: thirdPartyPool,
+            fetchedAt: now,
+            source: "agy-cli",
+            error: nil
+        ).withWeeklyPace(evaluatedAt: now)
+    }
+
+    private static func classifyGroup(_ group: RawGroup) -> AntigravityPoolKind {
+        let lower = group.name.lowercased()
+        if lower.contains("claude") || lower.contains("gpt") || lower.contains("3p") || lower.contains("third") {
+            return .thirdParty
+        }
+        return .gemini
+    }
+
+    private static func classifyBucket(_ bucket: RawBucket, fallback: AntigravityPoolKind) -> AntigravityPoolKind {
+        let idLower = bucket.id.lowercased()
+        if idLower.hasPrefix("gemini") { return .gemini }
+        if idLower.hasPrefix("3p") || idLower.contains("claude") || idLower.contains("gpt") { return .thirdParty }
+        return fallback
+    }
+
+    private static func normalizeWindow(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "5h" || lower.contains("5h") || lower.contains("five") {
+            return "5h"
+        }
+        if lower == "weekly" || lower == "7d" || lower.contains("week") {
+            return "weekly"
+        }
+        return lower
+    }
+
+    /// Parses verified `agy login --status` stdout, e.g.:
+    /// `"Signed in as user@example.com (Google OAuth)."` -> `"user@example.com"`.
+    public static func parseLoginStatus(_ stdout: String) -> String? {
+        for rawLine in stdout.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let range = line.range(of: "Signed in as ", options: [.caseInsensitive]) else {
+                continue
+            }
+            let remainder = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard let firstToken = remainder.split(whereSeparator: \.isWhitespace).first else {
+                continue
+            }
+            let cleaned = firstToken.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:()\"'"))
+            if cleaned.contains("@") && !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        return nil
+    }
+}
+
+private final class OutputCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func append(_ data: Data) {
+        lock.lock()
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        let copy = buffer
+        lock.unlock()
+        return String(decoding: copy, as: UTF8.self)
+    }
+}

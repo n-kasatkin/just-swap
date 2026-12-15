@@ -61,6 +61,7 @@ public actor AntigravitySwitchCoordinator {
     private let now: @Sendable () -> Date
 
     private var pendingSwitch: AntigravityPendingSwitch?
+    private var isEvaluatingPending = false
     private var failedResumeByPaneID: [String: RetainedFailure] = [:]
     private var verifiedBySessionID: [String: VerifiedBinding] = [:]
     private var lastPublishedState = AntigravitySwitchCoordinatorState()
@@ -180,6 +181,9 @@ public actor AntigravitySwitchCoordinator {
     /// Revalidates and advances any pending switch (automatic or manual) if sessions are now safe.
     @discardableResult
     public func reconcileAndProcessPending() async -> AntigravitySwitchOutcome? {
+        guard !isEvaluatingPending else {
+            return .noChange(reason: "commit-in-progress")
+        }
         guard pendingSwitch != nil else {
             _ = await refreshSessionState()
             return nil
@@ -220,6 +224,12 @@ public actor AntigravitySwitchCoordinator {
     /// User-initiated resume for a Herdr session that previously failed or needs recovery.
     @discardableResult
     public func resumeSession(id: String) async -> AntigravityHerdrRestartResult {
+        guard !isEvaluatingPending else {
+            return AntigravityHerdrRestartResult(warnings: ["Switch already in progress"])
+        }
+        isEvaluatingPending = true
+        defer { isEvaluatingPending = false }
+
         let vaultState = (try? await vault.loadState()) ?? AntigravityVault.VaultState()
         let settings = (try? await vault.loadSettings()) ?? .defaults
         let activeAccount = vaultState.activeAccountNumber.flatMap { num in
@@ -292,8 +302,7 @@ public actor AntigravitySwitchCoordinator {
             failedResumeByPaneID.removeValue(forKey: paneID)
             let sessionID = "herdr:\(paneID)"
             if let activeAccount,
-               let observedEmail = postByID[paneID]?.accountEmail,
-               observedEmail.lowercased() == activeAccount.email.lowercased() {
+               paneMatchesTargetAccount(postByID[paneID], targetEmail: activeAccount.email, accounts: vaultState.accounts) {
                 verifiedBySessionID[sessionID] = VerifiedBinding(slot: activeAccount.number, email: activeAccount.email)
                 await vault.appendLog(
                     level: "INFO",
@@ -323,6 +332,12 @@ public actor AntigravitySwitchCoordinator {
     // MARK: - Core Revalidation & Commit
 
     private func evaluateAndCommitPending() async -> AntigravitySwitchOutcome {
+        guard !isEvaluatingPending else {
+            return .noChange(reason: "commit-in-progress")
+        }
+        isEvaluatingPending = true
+        defer { isEvaluatingPending = false }
+
         guard var pending = pendingSwitch else {
             return .noChange(reason: "no-pending-switch")
         }
@@ -337,7 +352,9 @@ public actor AntigravitySwitchCoordinator {
 
         // Revalidate target slot before committing.
         guard let target = await validateTarget(slot: pending.targetSlot, source: pending.source, state: vaultState) else {
-            pendingSwitch = nil
+            if pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source {
+                pendingSwitch = nil
+            }
             await vault.appendLog(
                 level: "WARNING",
                 message: "Cancelled pending switch to slot \(pending.targetSlot): target is no longer eligible"
@@ -355,6 +372,9 @@ public actor AntigravitySwitchCoordinator {
 
         let runningPIDs = cli.runningAgyPIDs()
         let herdr = await herdrRestarter.inspectAgyPanes()
+        guard pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source else {
+            return .noChange(reason: "pending-superseded")
+        }
         let unmanagedPIDs = Self.unmanagedPIDs(runningPIDs: runningPIDs, herdrPanes: herdr.panes)
         let hasAnyRunning = !runningPIDs.isEmpty || !herdr.panes.isEmpty
 
@@ -559,9 +579,18 @@ public actor AntigravitySwitchCoordinator {
                 recordHistory: false
             )
         } catch {
-            pendingSwitch = nil
+            if pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source {
+                pendingSwitch = nil
+            }
             _ = await refreshSessionState()
             return .failed("Switch to slot \(target.number) failed: \(error.localizedDescription)")
+        }
+
+        // Clear this pending switch immediately after vault.switchTo succeeds so no
+        // concurrent timer tick or reentrant caller can ever re-trigger the same switch
+        // while Herdr panes are restarting.
+        if pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source {
+            pendingSwitch = nil
         }
 
         var combinedWarnings = switchResult.warnings
@@ -580,8 +609,7 @@ public actor AntigravitySwitchCoordinator {
             for pane in restart.restartedPanes {
                 failedResumeByPaneID.removeValue(forKey: pane.paneID)
                 let sessionID = "herdr:\(pane.paneID)"
-                let observedEmail = postByID[pane.paneID]?.accountEmail
-                if let observedEmail, observedEmail.lowercased() == target.email.lowercased() {
+                if paneMatchesTargetAccount(postByID[pane.paneID], targetEmail: target.email, accounts: vaultState.accounts) {
                     verifiedBySessionID[sessionID] = VerifiedBinding(slot: target.number, email: target.email)
                     await vault.appendLog(
                         level: "INFO",
@@ -629,7 +657,6 @@ public actor AntigravitySwitchCoordinator {
         )
         await vault.appendSwitchRecord(record)
 
-        pendingSwitch = nil
         _ = await refreshSessionState()
 
         return .switched(AntigravityCoordinatedSwitchResult(
@@ -804,6 +831,32 @@ public actor AntigravitySwitchCoordinator {
         )
     }
 
+    private static func matchesShortName(_ shortName: String, accountEmail: String) -> Bool {
+        let normalizedShort = shortName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedEmail = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedShort.isEmpty, !normalizedEmail.isEmpty else { return false }
+        let local = normalizedEmail.split(separator: "@", maxSplits: 1).first.map(String.init) ?? normalizedEmail
+        return local == normalizedShort || normalizedEmail == normalizedShort
+    }
+
+    private func paneMatchesTargetAccount(
+        _ pane: AntigravityHerdrPane?,
+        targetEmail: String,
+        accounts: [AntigravityVault.StoredAccount]
+    ) -> Bool {
+        guard let pane else { return false }
+        if let observedEmail = pane.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !observedEmail.isEmpty {
+            return observedEmail.lowercased() == targetEmail.lowercased()
+        }
+        if let shortName = pane.accountShortName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !shortName.isEmpty {
+            let matches = accounts.filter { Self.matchesShortName(shortName, accountEmail: $0.email) }
+            return matches.count == 1 && matches[0].email.lowercased() == targetEmail.lowercased()
+        }
+        return false
+    }
+
     private func verifiedBindingFor(
         pane: AntigravityHerdrPane,
         sessionID: String,
@@ -812,6 +865,18 @@ public actor AntigravitySwitchCoordinator {
         if let email = pane.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
             let slot = accountsByEmail[email.lowercased()]?.number
             return VerifiedBinding(slot: slot, email: email)
+        }
+        if let shortName = pane.accountShortName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !shortName.isEmpty {
+            let matches = accountsByEmail.values.filter { Self.matchesShortName(shortName, accountEmail: $0.email) }
+            if matches.count == 1, let match = matches.first {
+                return VerifiedBinding(slot: match.number, email: match.email)
+            }
+            if let cached = verifiedBySessionID[sessionID],
+               Self.matchesShortName(shortName, accountEmail: cached.email) {
+                return cached
+            }
+            return nil
         }
         return verifiedBySessionID[sessionID]
     }

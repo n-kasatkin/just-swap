@@ -66,7 +66,8 @@ struct AntigravityHerdrRestarterTests {
           }
         }
         """
-        // After ctrl+c x2, w1:p2 is still running agy (needs ctrl+d).
+        // After ctrl+c x2, w1:p2 is still running agy (needs ctrl+d);
+        // after ctrl+d, the exit verification poll sees no remaining agy panes.
         let postInterruptListJSON = """
         {
           "result": {
@@ -81,13 +82,19 @@ struct AntigravityHerdrRestarterTests {
           }
         }
         """
+        let emptyListJSON = #"{"result":{"agents":[]}}"#
 
         let restarter = AntigravityHerdrRestarter(
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
                 let listCount = recorded.record(args)
                 if args == ["agent", "list"] {
-                    let payload = (listCount == 1) ? initialListJSON : postInterruptListJSON
+                    let payload: String
+                    switch listCount {
+                    case 1: payload = initialListJSON
+                    case 2: payload = postInterruptListJSON
+                    default: payload = emptyListJSON
+                    }
                     return ProcessResult(status: 0, stdout: Data(payload.utf8), stderr: Data())
                 }
                 return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
@@ -105,15 +112,20 @@ struct AntigravityHerdrRestarterTests {
         #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: nil) == nil)
         #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: "   ") == nil)
 
-        // Busy pane w3:p1 and missing-ID pane w2:p1 must NEVER receive ctrl+c or pane run.
+        // Busy pane w3:p1 and missing-ID pane w2:p1 must NEVER receive ctrl+c, ctrl+d, or pane run.
         let calls = recorded.snapshot()
         #expect(calls == [
             ["agent", "list"],
+            ["pane", "read", "--source", "visible", "--lines", "10", "w1:p2"],
+            ["pane", "read", "--source", "visible", "--lines", "10", "w2:p1"],
+            ["pane", "read", "--source", "visible", "--lines", "10", "w3:p1"],
+            ["pane", "read", "--source", "visible", "--lines", "10", "w1:p2"],
             ["pane", "send-keys", "w1:p2", "ctrl+c"],
             ["pane", "send-keys", "w1:p2", "ctrl+c"],
             ["agent", "list"],
             ["pane", "send-keys", "w1:p2", "ctrl+d"],
-            ["pane", "run", "w1:p2", "agy --resume bf840ed8-be66-4b03-9240-2cd222cd2123f"],
+            ["agent", "list"],
+            ["pane", "run", "w1:p2", "agy --conversation=bf840ed8-be66-4b03-9240-2cd222cd2123f"],
         ])
     }
 
@@ -245,5 +257,150 @@ struct AntigravityHerdrRestarterTests {
         #expect(pendingPane?.hasPendingInput == true)
         #expect(pendingPane?.isVerifiedIdle == false)
         #expect(pendingPane?.blockReason == "Herdr pane w1:p6 has pending input, tool execution, or approval")
+    }
+
+    @Test("Preserves execution mode from pane snapshot, blocks on approval prompt, and skips relaunch if agy does not exit")
+    func preservesModeBlocksApprovalAndVerifiesExitBeforeRelaunch() async {
+        // 1. Snapshot parsing across all execution modes, ANSI escapes, JSON envelope,
+        // bracketed badges, bottom-4-line window, Unicode case-folding, and approval prompt.
+        let autoSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
+            "\u{1B}[32mauto mode\u{1B}[0m · gemini-3-pro · \u{1B}[36maccount: alice.dev\u{1B}[0m (84% left)"
+        )
+        #expect(autoSnap.mode == "auto")
+        #expect(autoSnap.modeFound == true)
+        #expect(autoSnap.accountShortName == "alice.dev")
+        #expect(autoSnap.approvalPending == false)
+
+        let acceptSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("accept edits · claude-opus · account: alice (50%)")
+        #expect(acceptSnap.mode == "accept-edits")
+        #expect(acceptSnap.modeFound == true)
+        #expect(acceptSnap.accountShortName == "alice")
+
+        let planSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("ExampleCity · plan [no sandbox] · account: alice.dev (80%)")
+        #expect(planSnap.mode == "plan")
+        #expect(planSnap.modeFound == true)
+        #expect(planSnap.accountShortName == "alice.dev")
+
+        let autoNoSandboxSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("auto mode [no sandbox]")
+        #expect(autoNoSandboxSnap.mode == "auto")
+        #expect(autoNoSandboxSnap.modeFound == true)
+
+        let proseSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("use auto mode to run tests · gemini-3-pro")
+        #expect(proseSnap.mode == nil)
+        #expect(proseSnap.modeFound == false)
+
+        let bypassSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("bypass! · gemini-3-pro")
+        #expect(bypassSnap.mode == "bypass")
+        #expect(bypassSnap.modeFound == true)
+
+        let manualSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("auto mode\nmanual review · gemini-3-pro")
+        #expect(manualSnap.mode == nil)
+        #expect(manualSnap.modeFound == true)
+
+        let scrollbackNoiseSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
+            "[Approval required] old prompt\nauto mode · account: stale\nline1\nline2\nline3\nline4"
+        )
+        #expect(scrollbackNoiseSnap.mode == nil)
+        #expect(scrollbackNoiseSnap.modeFound == false)
+        #expect(scrollbackNoiseSnap.approvalPending == false)
+        #expect(scrollbackNoiseSnap.accountShortName == nil)
+
+        let approvalSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
+            "[Approval required] Allow shell command?\nauto mode · account: bob (70%)"
+        )
+        #expect(approvalSnap.approvalPending == true)
+        #expect(approvalSnap.mode == "auto")
+        #expect(approvalSnap.modeFound == true)
+        #expect(approvalSnap.accountShortName == "bob")
+
+        let jsonEnvelopeSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
+            #"{"result":{"type":"pane_read","read":{"text":"auto mode · account: carol (90% left)"}}}"#
+        )
+        #expect(jsonEnvelopeSnap.mode == "auto")
+        #expect(jsonEnvelopeSnap.modeFound == true)
+        #expect(jsonEnvelopeSnap.accountShortName == "carol")
+
+        #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: "c1", executionMode: "auto") == "agy --conversation=c1 --mode auto")
+        #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: "c1", executionMode: "accept-edits") == "agy --conversation=c1 --mode accept-edits")
+        #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: "c1", executionMode: "plan") == "agy --conversation=c1 --mode plan")
+        #expect(AntigravityHerdrRestarter.resumeCommand(conversationID: "c1", executionMode: "bypass") == "agy --conversation=c1 --dangerously-skip-permissions")
+
+        // 2. resumeAgyPanes always captures a fresh pre-exit snapshot: preserves auto mode,
+        // clears stale auto mode when toggled back to manual review, and blocks on fresh
+        // [Approval required] even when executionMode was already set to "auto".
+        let modeRecorder = RecordedHerdrCommands()
+        let modeRestarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            commandRunner: { _, args, _ in
+                _ = modeRecorder.record(args)
+                if args == ["agent", "list"] {
+                    return ProcessResult(status: 0, stdout: Data(#"{"result":{"agents":[]}}"#.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    let paneID = args.last ?? ""
+                    switch paneID {
+                    case "w1:p2":
+                        return ProcessResult(
+                            status: 0,
+                            stdout: Data("auto mode · gemini-3-pro · account: alice.dev (84% left)".utf8),
+                            stderr: Data()
+                        )
+                    case "w1:p4":
+                        return ProcessResult(
+                            status: 0,
+                            stdout: Data("manual review · gemini-3-pro · account: alice.dev (84% left)".utf8),
+                            stderr: Data()
+                        )
+                    default:
+                        return ProcessResult(
+                            status: 0,
+                            stdout: Data("[Approval required] Run tool?\nauto mode · account: alice.dev".utf8),
+                            stderr: Data()
+                        )
+                    }
+                }
+                return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+
+        let modeResult = await modeRestarter.resumeAgyPanes([
+            AntigravityHerdrPane(paneID: "w1:p2", conversationID: "conv-auto-1", status: "done"),
+            AntigravityHerdrPane(paneID: "w1:p3", conversationID: "conv-approval-2", status: "done", executionMode: "auto"),
+            AntigravityHerdrPane(paneID: "w1:p4", conversationID: "conv-manual-4", status: "done", executionMode: "auto"),
+        ])
+        #expect(modeResult.restartedPanes.map(\.paneID) == ["w1:p2", "w1:p4"])
+        #expect(modeResult.restartedPanes.first(where: { $0.paneID == "w1:p2" })?.executionMode == "auto")
+        #expect(modeResult.restartedPanes.first(where: { $0.paneID == "w1:p4" })?.executionMode == nil)
+        #expect(modeResult.blockedPanes.map(\.pane.paneID) == ["w1:p3"])
+        let modeCalls = modeRecorder.snapshot()
+        #expect(modeCalls.contains(["pane", "run", "w1:p2", "agy --conversation=conv-auto-1 --mode auto"]))
+        #expect(modeCalls.contains(["pane", "run", "w1:p4", "agy --conversation=conv-manual-4"]))
+        #expect(!modeCalls.contains(where: { $0.contains("w1:p3") && $0.prefix(2) == ["pane", "send-keys"] }))
+
+        // 3. When agy remains listed in `herdr agent list` after all exit attempts,
+        // `herdr pane run` must NEVER be called.
+        let stuckRecorder = RecordedHerdrCommands()
+        let stuckListJSON = #"{"result":{"agents":[{"pane_id":"w1:p9","agent":"agy","status":"idle","agent_session":{"value":"conv-stuck-9"}}]}}"#
+        let stuckRestarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            commandRunner: { _, args, _ in
+                _ = stuckRecorder.record(args)
+                if args == ["agent", "list"] {
+                    return ProcessResult(status: 0, stdout: Data(stuckListJSON.utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
+            },
+            sleepHandler: { _ in },
+            exitPollAttempts: 2
+        )
+
+        let stuckResult = await stuckRestarter.resumeAgyPanes([
+            AntigravityHerdrPane(paneID: "w1:p9", conversationID: "conv-stuck-9", status: "idle", executionMode: "auto")
+        ])
+        #expect(stuckResult.restartedCount == 0)
+        #expect(stuckResult.failedPanes.count == 1)
+        #expect(stuckResult.failedPanes[0].reason.contains("did not exit cleanly"))
+        #expect(!stuckRecorder.snapshot().contains(where: { $0.prefix(2) == ["pane", "run"] }))
     }
 }

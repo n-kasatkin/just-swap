@@ -32,8 +32,17 @@ private final class StubCoordinatorCLI: AntigravityCLIProtocol, @unchecked Senda
 private actor MockHerdrRestarter: AntigravityHerdrRestarting {
     private var inspection = AntigravityHerdrInspection(available: true, panes: [])
     private var postResumeEmail: String?
+    private var postResumeShortName: String?
     private var failNextResume = false
     private var resumeCalls: [[String]] = []
+    private var pauseNextResume = false
+    private var resumeStarted = false
+    private var resumeStartedWaiter: CheckedContinuation<Void, Never>?
+    private var resumeReleaseWaiter: CheckedContinuation<Void, Never>?
+    private var pauseNextInspect = false
+    private var inspectStarted = false
+    private var inspectStartedWaiter: CheckedContinuation<Void, Never>?
+    private var inspectReleaseWaiter: CheckedContinuation<Void, Never>?
 
     func setInspection(_ next: AntigravityHerdrInspection) {
         inspection = next
@@ -43,8 +52,46 @@ private actor MockHerdrRestarter: AntigravityHerdrRestarting {
         postResumeEmail = email
     }
 
+    func setPostResumeShortName(_ shortName: String?) {
+        postResumeShortName = shortName
+    }
+
     func setFailNextResume(_ fail: Bool) {
         failNextResume = fail
+    }
+
+    func setPauseNextResume(_ pause: Bool) {
+        pauseNextResume = pause
+        resumeStarted = false
+    }
+
+    func waitUntilResumeStarted() async {
+        if resumeStarted { return }
+        await withCheckedContinuation { cont in
+            resumeStartedWaiter = cont
+        }
+    }
+
+    func releaseResume() {
+        resumeReleaseWaiter?.resume()
+        resumeReleaseWaiter = nil
+    }
+
+    func setPauseNextInspect(_ pause: Bool) {
+        pauseNextInspect = pause
+        inspectStarted = false
+    }
+
+    func waitUntilInspectStarted() async {
+        if inspectStarted { return }
+        await withCheckedContinuation { cont in
+            inspectStartedWaiter = cont
+        }
+    }
+
+    func releaseInspect() {
+        inspectReleaseWaiter?.resume()
+        inspectReleaseWaiter = nil
     }
 
     func recordedResumePaneIDs() -> [[String]] {
@@ -52,13 +99,33 @@ private actor MockHerdrRestarter: AntigravityHerdrRestarting {
     }
 
     func inspectAgyPanes() async -> AntigravityHerdrInspection {
-        inspection
+        if pauseNextInspect {
+            pauseNextInspect = false
+            inspectStarted = true
+            inspectStartedWaiter?.resume()
+            inspectStartedWaiter = nil
+            await withCheckedContinuation { cont in
+                inspectReleaseWaiter = cont
+            }
+        }
+        return inspection
     }
 
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
         let shouldFail = failNextResume
         let verifiedEmail = postResumeEmail
+        let verifiedShortName = postResumeShortName
         resumeCalls.append(panes.map(\.paneID))
+
+        if pauseNextResume {
+            pauseNextResume = false
+            resumeStarted = true
+            resumeStartedWaiter?.resume()
+            resumeStartedWaiter = nil
+            await withCheckedContinuation { cont in
+                resumeReleaseWaiter = cont
+            }
+        }
 
         var restarted: [AntigravityHerdrPane] = []
         var failed: [AntigravityHerdrPaneFailure] = []
@@ -79,6 +146,7 @@ private actor MockHerdrRestarter: AntigravityHerdrRestarting {
             }
             var updated = pane
             updated.accountEmail = verifiedEmail
+            updated.accountShortName = verifiedShortName
             restarted.append(updated)
         }
 
@@ -387,5 +455,76 @@ struct AntigravitySwitchCoordinatorTests {
         let afterResume = await h.coordinator.currentState()
         #expect(afterResume.sessions.first?.state == .unverified)
         #expect(afterResume.sessions.first?.verifiedSlot == nil)
+    }
+
+    @Test("Concurrent reconcile and resume during in-flight commit never trigger a second switch or restart")
+    func concurrentReconcileDoesNotDoubleCommitOrDoubleResume() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+
+        h.cli.setPIDs([5005])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-concurrent", pid: 5005, status: "done")
+        ]))
+        // Verify post-resume identity via unique statusline accountShortName when full email is absent.
+        await h.herdr.setPostResumeEmail(nil)
+        await h.herdr.setPostResumeShortName("b")
+        await h.herdr.setPauseNextResume(true)
+
+        let firstSwitchTask = Task {
+            await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "proactive"))
+        }
+
+        // Wait until the first commit is suspended inside resumeAgyPanes (after vault.switchTo succeeded).
+        await h.herdr.waitUntilResumeStarted()
+
+        let reentrantReconcile = await h.coordinator.reconcileAndProcessPending()
+        #expect(reentrantReconcile == .noChange(reason: "commit-in-progress"))
+
+        let reentrantResume = await h.coordinator.resumeSession(id: "herdr:w1:p1")
+        #expect(reentrantResume.restartedCount == 0)
+        #expect(reentrantResume.warnings == ["Switch already in progress"])
+
+        await h.herdr.releaseResume()
+        let firstOutcome = await firstSwitchTask.value
+        if case .switched(let res) = firstOutcome {
+            #expect(res.switchResult.toSlot == 2)
+            #expect(res.restartedCount == 1)
+            #expect(res.fullyVerified == true)
+        } else {
+            Issue.record("Expected first switch to complete cleanly, got \(firstOutcome)")
+        }
+
+        #expect(await h.herdr.recordedResumePaneIDs() == [["w1:p1"]])
+        #expect(h.vault.readSwitchHistory().count == 1)
+
+        // Verify a manual switch arriving while evaluateAndCommitPending is suspended in inspectAgyPanes()
+        // supersedes the stale automatic pending switch instead of being clobbered.
+        await h.herdr.setPostResumeShortName("c")
+        await h.herdr.setPauseNextInspect(true)
+        let staleAutoTask = Task {
+            await h.coordinator.requestSwitch(toSlot: 1, source: .automatic(trigger: "proactive"))
+        }
+        await h.herdr.waitUntilInspectStarted()
+
+        let manualDuringInspect = await h.coordinator.requestSwitch(toSlot: 3, source: .manual)
+        #expect(manualDuringInspect == .noChange(reason: "commit-in-progress"))
+
+        await h.herdr.releaseInspect()
+        let staleAutoOutcome = await staleAutoTask.value
+        #expect(staleAutoOutcome == .noChange(reason: "pending-superseded"))
+        #expect((try await h.vault.loadState()).activeAccountNumber == 2)
+        #expect((await h.coordinator.currentState()).sessions.first?.verifiedSlot == 2)
+
+        // Next reconcile cleanly commits the preserved manual switch to slot 3.
+        let manualCommit = await h.coordinator.reconcileAndProcessPending()
+        if case .switched(let res) = manualCommit {
+            #expect(res.switchResult.toSlot == 3)
+            #expect(res.fullyVerified == true)
+        } else {
+            Issue.record("Expected preserved manual switch to slot 3 to commit, got \(String(describing: manualCommit))")
+        }
+        #expect(await h.herdr.recordedResumePaneIDs() == [["w1:p1"], ["w1:p1"]])
+        #expect(h.vault.readSwitchHistory().count == 2)
     }
 }

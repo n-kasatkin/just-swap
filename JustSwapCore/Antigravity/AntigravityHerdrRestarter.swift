@@ -10,6 +10,8 @@ public struct AntigravityHerdrPane: Sendable, Equatable {
     public var status: String?
     public var hasPendingInput: Bool
     public var accountEmail: String?
+    public var accountShortName: String?
+    public var executionMode: String?
 
     public init(
         paneID: String,
@@ -18,7 +20,9 @@ public struct AntigravityHerdrPane: Sendable, Equatable {
         pid: Int32? = nil,
         status: String? = nil,
         hasPendingInput: Bool = false,
-        accountEmail: String? = nil
+        accountEmail: String? = nil,
+        accountShortName: String? = nil,
+        executionMode: String? = nil
     ) {
         self.paneID = paneID
         self.conversationID = conversationID
@@ -27,6 +31,8 @@ public struct AntigravityHerdrPane: Sendable, Equatable {
         self.status = status
         self.hasPendingInput = hasPendingInput
         self.accountEmail = accountEmail
+        self.accountShortName = accountShortName
+        self.executionMode = executionMode
     }
 
     /// True only when Herdr reports an explicit idle state and no pending input, draft, tool, or approval.
@@ -135,6 +141,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     private let interruptDelay: Duration
     private let exitDelay: Duration
     private let fallbackExitDelay: Duration
+    private let exitPollAttempts: Int
+    private let exitPollInterval: Duration
     private let commandTimeout: TimeInterval
 
     public init(
@@ -147,6 +155,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         interruptDelay: Duration = .milliseconds(250),
         exitDelay: Duration = .milliseconds(600),
         fallbackExitDelay: Duration = .milliseconds(500),
+        exitPollAttempts: Int = 10,
+        exitPollInterval: Duration = .milliseconds(300),
         commandTimeout: TimeInterval = 5.0
     ) {
         let env = Self.makeEnvironment(from: environment, homeDirectory: homeDirectory)
@@ -174,6 +184,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         self.interruptDelay = interruptDelay
         self.exitDelay = exitDelay
         self.fallbackExitDelay = fallbackExitDelay
+        self.exitPollAttempts = exitPollAttempts
+        self.exitPollInterval = exitPollInterval
         self.commandTimeout = commandTimeout
     }
 
@@ -190,9 +202,23 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     error: Self.extractErrorMessage(result)
                 )
             }
+            var panes = Self.parseAgyPanes(from: result.stdout)
+            for idx in panes.indices {
+                if let snapshot = await readPaneSnapshot(paneID: panes[idx].paneID, using: herdr) {
+                    if snapshot.modeFound {
+                        panes[idx].executionMode = snapshot.mode
+                    }
+                    if snapshot.approvalPending {
+                        panes[idx].hasPendingInput = true
+                    }
+                    if panes[idx].accountShortName == nil, let shortName = snapshot.accountShortName {
+                        panes[idx].accountShortName = shortName
+                    }
+                }
+            }
             return AntigravityHerdrInspection(
                 available: true,
-                panes: Self.parseAgyPanes(from: result.stdout),
+                panes: panes,
                 error: nil
             )
         } catch {
@@ -218,9 +244,26 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if let reason = pane.blockReason {
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
-            } else {
-                eligible.append(pane)
+                continue
             }
+            var candidate = pane
+            if let snapshot = await readPaneSnapshot(paneID: candidate.paneID, using: herdr) {
+                if snapshot.approvalPending {
+                    candidate.hasPendingInput = true
+                    let reason = candidate.blockReason
+                        ?? "Herdr pane \(candidate.paneID) has pending input, tool execution, or approval"
+                    blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
+                    warnings.append(reason)
+                    continue
+                }
+                if snapshot.modeFound {
+                    candidate.executionMode = snapshot.mode
+                }
+                if let shortName = snapshot.accountShortName {
+                    candidate.accountShortName = shortName
+                }
+            }
+            eligible.append(candidate)
         }
 
         guard !eligible.isEmpty else {
@@ -243,9 +286,14 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
         await sleepHandler(exitDelay)
 
+        var confirmedExitedIDs: Set<String> = []
+
         // If any targeted eligible pane is still running agy, fall back to ctrl+d.
         if let remaining = await listAgyPanes(using: herdr) {
             let remainingIDs = Set(remaining.map(\.paneID))
+            for pane in eligible where !remainingIDs.contains(pane.paneID) {
+                confirmedExitedIDs.insert(pane.paneID)
+            }
             let stillRunning = eligible.filter { remainingIDs.contains($0.paneID) }
             if !stillRunning.isEmpty {
                 for pane in stillRunning {
@@ -255,12 +303,40 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             }
         }
 
-        // Relaunch agy with exact conversation ID in each eligible pane.
+        // Poll until every remaining eligible pane is confirmed gone from `herdr agent list`
+        // before running a shell command in that pane.
+        var pendingExitIDs = Set(eligible.map(\.paneID)).subtracting(confirmedExitedIDs)
+        if !pendingExitIDs.isEmpty {
+            let maxAttempts = max(1, exitPollAttempts)
+            for attempt in 0..<maxAttempts {
+                if let current = await listAgyPanes(using: herdr) {
+                    let liveIDs = Set(current.map(\.paneID))
+                    for id in pendingExitIDs where !liveIDs.contains(id) {
+                        confirmedExitedIDs.insert(id)
+                    }
+                    pendingExitIDs.subtract(confirmedExitedIDs)
+                    if pendingExitIDs.isEmpty {
+                        break
+                    }
+                }
+                if attempt + 1 < maxAttempts {
+                    await sleepHandler(exitPollInterval)
+                }
+            }
+        }
+
+        // Relaunch agy with exact conversation ID ONLY in panes confirmed exited.
         var restarted: [AntigravityHerdrPane] = []
         var failed: [AntigravityHerdrPaneFailure] = []
 
         for pane in eligible {
-            guard let cmd = Self.resumeCommand(conversationID: pane.conversationID) else {
+            guard confirmedExitedIDs.contains(pane.paneID) else {
+                let msg = "agy did not exit cleanly in Herdr pane \(pane.paneID); skipped relaunch to avoid corrupting session"
+                failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
+                warnings.append(msg)
+                continue
+            }
+            guard let cmd = Self.resumeCommand(conversationID: pane.conversationID, executionMode: pane.executionMode) else {
                 let reason = "Herdr pane \(pane.paneID) is missing an exact conversation ID"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
@@ -307,6 +383,151 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             return nil
         }
         return Self.parseAgyPanes(from: result.stdout)
+    }
+
+    private func readPaneSnapshot(
+        paneID: String,
+        using herdr: URL
+    ) async -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool)? {
+        let timeout = min(commandTimeout, 2.0)
+        guard let result = try? await commandRunner(
+            herdr,
+            ["pane", "read", "--source", "visible", "--lines", "10", paneID],
+            timeout
+        ), result.status == 0 else {
+            return nil
+        }
+        let raw = String(decoding: result.stdout, as: UTF8.self)
+        return Self.parsePaneStatusSnapshot(raw)
+    }
+
+    private struct PaneReadEnvelope: Decodable {
+        struct ReadBody: Decodable {
+            var text: String?
+        }
+        struct ResultBody: Decodable {
+            var read: ReadBody?
+            var text: String?
+        }
+
+        var result: ResultBody?
+        var read: ReadBody?
+        var text: String?
+
+        var resolvedText: String? {
+            result?.read?.text ?? result?.text ?? read?.text ?? text
+        }
+    }
+
+    private static let ansiEscapeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\u001B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\))"#
+    )
+
+    private static func stripANSI(_ text: String) -> String {
+        guard let regex = ansiEscapeRegex, text.contains("\u{1B}") else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+    }
+
+    private static func unwrapPaneReadText(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let envelope = try? JSONDecoder().decode(PaneReadEnvelope.self, from: data),
+           let extracted = envelope.resolvedText {
+            return extracted
+        }
+        return text
+    }
+
+    private static func matchesModeBadge(_ cleaned: String, token: String) -> Bool {
+        if cleaned == token { return true }
+        guard cleaned.hasPrefix(token) else { return false }
+        let suffix = cleaned.dropFirst(token.count)
+        return suffix.hasPrefix("[")
+            || suffix.hasPrefix(" [")
+            || suffix.hasPrefix("(")
+            || suffix.hasPrefix(" (")
+    }
+
+    /// Parses the bottom 4 non-empty visible lines of `herdr pane read --source visible --lines 10 <paneID>`
+    /// to detect execution mode (`auto`, `accept-edits`, `plan`, `bypass`, or explicit `manual review` with
+    /// `mode = nil, modeFound = true`), statusline account short name, and any `[Approval required]` prompt.
+    public static func parsePaneStatusSnapshot(
+        _ text: String
+    ) -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool) {
+        let plain = stripANSI(unwrapPaneReadText(text))
+        let nonEmptyLines = plain
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var approvalPending = false
+        var detectedMode: String?
+        var foundMode = false
+        var accountShortName: String?
+
+        for trimmed in nonEmptyLines.suffix(4).reversed() {
+            if trimmed.range(of: "[approval required]", options: .caseInsensitive) != nil {
+                approvalPending = true
+            }
+
+            if !foundMode {
+                let hasDot = trimmed.contains("·")
+                let segments = hasDot
+                    ? trimmed.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    : [trimmed]
+
+                for segment in segments {
+                    let cleaned = String(segment.drop(while: { !$0.isLetter && !$0.isNumber }))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if cleaned.isEmpty { continue }
+
+                    if matchesModeBadge(cleaned, token: "auto mode") {
+                        detectedMode = "auto"
+                        foundMode = true
+                        break
+                    }
+                    if matchesModeBadge(cleaned, token: "accept edits") {
+                        detectedMode = "accept-edits"
+                        foundMode = true
+                        break
+                    }
+                    if matchesModeBadge(cleaned, token: "bypass!") {
+                        detectedMode = "bypass"
+                        foundMode = true
+                        break
+                    }
+                    if matchesModeBadge(cleaned, token: "manual review") {
+                        detectedMode = nil
+                        foundMode = true
+                        break
+                    }
+                    if matchesModeBadge(cleaned, token: "plan")
+                        || matchesModeBadge(cleaned, token: "plan mode") {
+                        detectedMode = "plan"
+                        foundMode = true
+                        break
+                    }
+                }
+            }
+
+            if accountShortName == nil, let range = trimmed.range(of: "account:", options: .caseInsensitive) {
+                let after = trimmed[range.upperBound...].drop(while: { $0.isWhitespace })
+                let stopChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "(·|,)"))
+                let name = String(after.prefix(while: { ch in
+                    ch.unicodeScalars.allSatisfy { !stopChars.contains($0) }
+                }))
+                if !name.isEmpty {
+                    accountShortName = name
+                }
+            }
+        }
+
+        return (mode: detectedMode, modeFound: foundMode, accountShortName: accountShortName, approvalPending: approvalPending)
     }
 
     public static func resolveExecutable(
@@ -436,10 +657,27 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     /// Builds an exact-ID resume command. Returns `nil` when `conversationID` is missing or empty
     /// so we never guess the latest conversation or launch a bare `agy` session.
     public static func resumeCommand(conversationID: String?) -> String? {
+        resumeCommand(conversationID: conversationID, executionMode: nil)
+    }
+
+    public static func resumeCommand(conversationID: String?, executionMode: String?) -> String? {
         guard let raw = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        return "agy --resume \(shellQuoteIfNeeded(raw))"
+        var cmd = "agy --conversation=\(shellQuoteIfNeeded(raw))"
+        switch executionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto":
+            cmd += " --mode auto"
+        case "accept-edits":
+            cmd += " --mode accept-edits"
+        case "plan":
+            cmd += " --mode plan"
+        case "bypass":
+            cmd += " --dangerously-skip-permissions"
+        default:
+            break
+        }
+        return cmd
     }
 
     private static func shellQuoteIfNeeded(_ value: String) -> String {

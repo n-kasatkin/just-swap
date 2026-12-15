@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import JustSwapCore
 import Observation
@@ -42,6 +43,7 @@ final class AntigravityAppModel {
     @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var coordinatorTask: Task<Void, Never>?
+    @ObservationIgnored private var verificationTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var loadInFlight = false
     @ObservationIgnored private var reloadQueued = false
     @ObservationIgnored private let noAutoswitch: Bool
@@ -65,6 +67,7 @@ final class AntigravityAppModel {
     var loadedAt: Date?
     var refreshing = false
     var probingSlots: Set<Int> = []
+    var verifyingAccounts: Set<String> = []
     var busySlots: Set<Int> = []
     var listBusy = false
     var refreshError: String?
@@ -164,6 +167,7 @@ final class AntigravityAppModel {
         eventTask = nil
         coordinatorTask?.cancel()
         coordinatorTask = nil
+        cancelAllVerificationPolling()
         noBrowserSession?.cancel()
         noBrowserSession = nil
         autoStatus = .stopped
@@ -342,6 +346,7 @@ final class AntigravityAppModel {
         liveProcessWarning = nil
         loadedAt = Date()
         recordSparklineSamples(from: accounts)
+        reconcileVerifyingAccounts()
     }
 
     private func recordSparklineSamples(from accounts: [AntigravityAccount]) {
@@ -468,14 +473,104 @@ final class AntigravityAppModel {
         rowErrors[slot] = nil
         defer { probingSlots.remove(slot) }
         do {
-            _ = try await usageService.refreshSlot(slot, force: true)
+            let updated = try await usageService.refreshSlot(slot, force: true)
             await reload()
             reloadHistoryAndLog()
+            if updated.health(for: antigravitySettings.pool).verificationURL == nil {
+                cancelVerificationPolling(accountID: updated.id)
+            }
         } catch {
             if AntigravityHealth.extractVerificationURL(from: error.localizedDescription) != nil {
                 await reload()
             } else {
                 rowErrors[slot] = error.localizedDescription
+            }
+        }
+    }
+
+    func openVerification(accountID: String, url: URL) {
+        NSWorkspace.shared.open(url)
+        startVerificationPolling(accountID: accountID)
+    }
+
+    private func startVerificationPolling(accountID rawID: String) {
+        let accountID = rawID.lowercased()
+        verificationTasks[accountID]?.task.cancel()
+        let token = UUID()
+        verifyingAccounts.insert(accountID)
+        if let slot = accounts.first(where: { $0.id == accountID })?.number {
+            rowErrors[slot] = nil
+        }
+
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.verificationTasks[accountID]?.id == token {
+                    self.verificationTasks.removeValue(forKey: accountID)
+                    self.verifyingAccounts.remove(accountID)
+                }
+            }
+
+            let maxAttempts = 12
+            for attempt in 0..<maxAttempts {
+                let delay: Duration = (attempt == 0) ? .seconds(5) : .seconds(8)
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard let slot = self.accounts.first(where: { $0.id == accountID })?.number else {
+                    return
+                }
+
+                var refreshed: AntigravityAccount?
+                do {
+                    refreshed = try await self.usageService.refreshSlot(slot, force: true)
+                } catch AntigravityError.liveProcessDeferred(let pids) {
+                    guard !Task.isCancelled else { return }
+                    self.rowErrors[slot] = AntigravityError.liveProcessDeferred(pids: pids).localizedDescription
+                    return
+                } catch {
+                    // Keep polling silently while verification propagates; reload reflects stored health.
+                }
+                guard !Task.isCancelled else { return }
+                await self.reload()
+                if refreshed != nil {
+                    self.reloadHistoryAndLog()
+                }
+                guard !Task.isCancelled else { return }
+
+                let current = refreshed ?? self.accounts.first { $0.id == accountID }
+                let stillNeedsVerification = current?.health(for: self.antigravitySettings.pool).verificationURL != nil
+                if !stillNeedsVerification {
+                    return
+                }
+            }
+        }
+        verificationTasks[accountID] = (id: token, task: task)
+    }
+
+    private func cancelVerificationPolling(accountID rawID: String) {
+        let accountID = rawID.lowercased()
+        verificationTasks.removeValue(forKey: accountID)?.task.cancel()
+        verifyingAccounts.remove(accountID)
+    }
+
+    private func cancelAllVerificationPolling() {
+        for (_, entry) in verificationTasks {
+            entry.task.cancel()
+        }
+        verificationTasks.removeAll()
+        verifyingAccounts.removeAll()
+    }
+
+    private func reconcileVerifyingAccounts() {
+        guard !verifyingAccounts.isEmpty else { return }
+        for accountID in Array(verifyingAccounts) {
+            let stillNeedsVerification = accounts.first { $0.id == accountID }?
+                .health(for: antigravitySettings.pool).verificationURL != nil
+            if !stillNeedsVerification {
+                cancelVerificationPolling(accountID: accountID)
             }
         }
     }
@@ -549,6 +644,9 @@ final class AntigravityAppModel {
 
     func reauthenticate(slot: Int) async {
         await runSlotAction(slot) {
+            if let accountID = self.accounts.first(where: { $0.number == slot })?.id {
+                self.cancelVerificationPolling(accountID: accountID)
+            }
             try await self.cli.loginInteractive()
             _ = try await self.vault.captureLoggedInAccount(expectedSlot: slot)
             self.notice = "Re-authenticated slot \(slot)"
@@ -641,6 +739,9 @@ final class AntigravityAppModel {
 
     func remove(slot: Int) async {
         await runSlotAction(slot) {
+            if let accountID = self.accounts.first(where: { $0.number == slot })?.id {
+                self.cancelVerificationPolling(accountID: accountID)
+            }
             try await self.vault.remove(slot: slot)
         }
     }
@@ -682,6 +783,7 @@ final class AntigravityAppModel {
 
     func purgeAll() async -> Bool {
         guard !listBusy else { return false }
+        cancelAllVerificationPolling()
         listBusy = true
         pageError = nil
         defer { listBusy = false }

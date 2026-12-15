@@ -37,7 +37,7 @@ public struct AntigravityHerdrPane: Sendable, Equatable {
             return false
         }
         switch normalized {
-        case "idle", "waiting_for_input", "waiting-for-input", "ready":
+        case "idle", "done", "waiting_for_input", "waiting-for-input", "ready":
             return true
         default:
             return false
@@ -352,6 +352,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             var agent: String?
             var cwd: String?
             var pid: Int32?
+            var agentStatus: String?
             var status: String?
             var state: String?
             var activity: String?
@@ -369,6 +370,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 case agent
                 case cwd
                 case pid
+                case agentStatus = "agent_status"
                 case status
                 case state
                 case activity
@@ -407,8 +409,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             let convID = (rawConv?.isEmpty == false) ? rawConv : nil
             let rawCwd = item.cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
             let cwd = (rawCwd?.isEmpty == false) ? rawCwd : nil
-            let rawStatus = (item.status ?? item.state ?? item.activity)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let status = (rawStatus?.isEmpty == false) ? rawStatus : nil
+            let status = [item.agentStatus, item.status, item.state, item.activity]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
             let pending = (item.hasPendingInput == true)
                 || (item.pendingInput == true)
                 || (item.pendingApproval == true)

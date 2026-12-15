@@ -156,4 +156,94 @@ struct AntigravityHerdrRestarterTests {
         #expect(noAgyResult.restartedCount == 0)
         #expect(noAgyResult.warnings.isEmpty)
     }
+
+    @Test("Parses live herdr agent_status values: done is verified idle, working and blocked are blocked with exact status")
+    func parsesLiveAgentStatusValues() {
+        let json = """
+        {
+          "result": {
+            "agents": [
+              {
+                "pane_id": "w1:p1",
+                "agent": "agy",
+                "cwd": "/Users/x/work/done",
+                "agent_status": "done",
+                "agent_session": { "value": "conv-done-1" }
+              },
+              {
+                "pane_id": "w1:p2",
+                "agent": "agy",
+                "cwd": "/Users/x/work/working",
+                "agent_status": "working",
+                "agent_session": { "value": "conv-working-2" }
+              },
+              {
+                "pane_id": "w1:p3",
+                "agent": "agy",
+                "cwd": "/Users/x/work/blocked",
+                "agent_status": "blocked",
+                "agent_session": { "value": "conv-blocked-3" }
+              },
+              {
+                "pane_id": "w1:p4",
+                "agent": "agy",
+                "cwd": "/Users/x/work/unknown",
+                "agent_status": "unknown",
+                "agent_session": { "value": "conv-unknown-4" }
+              },
+              {
+                "pane_id": "w1:p5",
+                "agent": "agy",
+                "cwd": "/Users/x/work/fallback",
+                "agent_status": "",
+                "status": "idle",
+                "agent_session": { "value": "conv-fallback-5" }
+              },
+              {
+                "pane_id": "w1:p6",
+                "agent": "agy",
+                "cwd": "/Users/x/work/pending",
+                "agent_status": "done",
+                "has_pending_input": true,
+                "agent_session": { "value": "conv-pending-6" }
+              }
+            ]
+          }
+        }
+        """
+
+        let panes = AntigravityHerdrRestarter.parseAgyPanes(from: Data(json.utf8))
+        #expect(panes.count == 6)
+
+        let donePane = panes.first { $0.paneID == "w1:p1" }
+        #expect(donePane?.status == "done")
+        #expect(donePane?.isVerifiedIdle == true)
+        #expect(donePane?.blockReason == nil)
+
+        let workingPane = panes.first { $0.paneID == "w1:p2" }
+        #expect(workingPane?.status == "working")
+        #expect(workingPane?.isVerifiedIdle == false)
+        #expect(workingPane?.blockReason == "Herdr pane w1:p2 is not verified idle (working)")
+
+        let blockedPane = panes.first { $0.paneID == "w1:p3" }
+        #expect(blockedPane?.status == "blocked")
+        #expect(blockedPane?.isVerifiedIdle == false)
+        #expect(blockedPane?.blockReason == "Herdr pane w1:p3 is not verified idle (blocked)")
+
+        let unknownPane = panes.first { $0.paneID == "w1:p4" }
+        #expect(unknownPane?.status == "unknown")
+        #expect(unknownPane?.isVerifiedIdle == false)
+        #expect(unknownPane?.blockReason == "Herdr pane w1:p4 is not verified idle (unknown)")
+
+        let fallbackPane = panes.first { $0.paneID == "w1:p5" }
+        #expect(fallbackPane?.status == "idle")
+        #expect(fallbackPane?.isVerifiedIdle == true)
+        #expect(fallbackPane?.blockReason == nil)
+
+        let pendingPane = panes.first { $0.paneID == "w1:p6" }
+        #expect(pendingPane?.status == "done")
+        #expect(pendingPane?.hasPendingInput == true)
+        #expect(pendingPane?.isVerifiedIdle == false)
+        #expect(pendingPane?.blockReason == "Herdr pane w1:p6 has pending input, tool execution, or approval")
+    }
 }

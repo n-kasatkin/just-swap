@@ -410,8 +410,15 @@ public actor AntigravityUsageStore {
         ensureLoaded()
         let key = email.lowercased()
         var e = entries[key] ?? Entry()
+        let previousError = e.lastError
         e.lastAttemptAt = now
-        e.lastError = error
+        let hadVerificationURL = previousError.flatMap(AntigravityHealth.extractVerificationURL(from:)) != nil
+        let newHasVerificationURL = AntigravityHealth.extractVerificationURL(from: error) != nil
+        if hadVerificationURL && !newHasVerificationURL && !isAuthFailure {
+            e.lastError = previousError
+        } else {
+            e.lastError = error
+        }
         e.leaseOwner = nil
         e.leaseExpiresAt = nil
 

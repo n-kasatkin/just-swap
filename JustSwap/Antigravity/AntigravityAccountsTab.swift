@@ -257,6 +257,7 @@ struct AntigravityAccountRowView: View {
         let fiveLine = model.fiveHourLine(row)
         let sevenLine = model.sevenDayLine(row)
         let isProbing = model.probingSlots.contains(row.number) || row.usageFetchInFlight
+        let isVerifying = model.verifyingAccounts.contains(row.id)
 
         VStack(alignment: .leading, spacing: Theme.gap) {
             HStack(spacing: 6) {
@@ -268,15 +269,23 @@ struct AntigravityAccountRowView: View {
                                 .font(Theme.font(13, .medium))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            if let verifyURL = health.verificationURL, !isProbing {
-                                VerifyInlineButton(url: verifyURL, accountName: row.shortName)
+                            if let verifyURL = health.verificationURL, isVerifying {
+                                VerifyInlineButton(accountName: row.shortName, isVerifying: true) {
+                                    model.openVerification(accountID: row.id, url: verifyURL)
+                                }
+                            } else if let verifyURL = health.verificationURL, !isProbing {
+                                VerifyInlineButton(accountName: row.shortName, isVerifying: false) {
+                                    model.openVerification(accountID: row.id, url: verifyURL)
+                                }
                             } else if let glyph = health.glyph, !isProbing {
                                 Image(systemName: glyph)
                                     .font(Theme.font(11, .medium))
                                     .foregroundStyle(Theme.tone(health.tone))
                                     .help(status)
                             }
-                            freshness(isProbing: isProbing).fixedSize()
+                            if !isVerifying {
+                                freshness(isProbing: isProbing).fixedSize()
+                            }
                         }
                         thirdPartyCompactReadout(usage: usage, fiveLine: fiveLine, sevenLine: sevenLine)
                     }
@@ -311,7 +320,7 @@ struct AntigravityAccountRowView: View {
                 .accessibilityActions {
                     if let verifyURL = health.verificationURL {
                         Button("Verify in Browser") {
-                            NSWorkspace.shared.open(verifyURL)
+                            model.openVerification(accountID: row.id, url: verifyURL)
                         }
                     }
                 }
@@ -379,19 +388,28 @@ struct AntigravityAccountRowView: View {
 // MARK: - Inline Verification Pill
 
 private struct VerifyInlineButton: View {
-    let url: URL
     let accountName: String
+    let isVerifying: Bool
+    let action: () -> Void
     @State private var hover = false
 
     var body: some View {
-        Button {
-            NSWorkspace.shared.open(url)
-        } label: {
-            HStack(spacing: 2) {
-                Text("Verify")
-                    .font(Theme.font(10, .semibold))
-                Image(systemName: "arrow.up.right")
-                    .font(Theme.font(10, .semibold))
+        let pillFont = Font.system(size: min(Theme.pointSize(10), 11), weight: .semibold)
+        Button(action: action) {
+            HStack(spacing: isVerifying ? 3 : 2) {
+                if isVerifying {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.65)
+                        .frame(width: 10, height: 10)
+                    Text("Checking…")
+                        .font(pillFont)
+                } else {
+                    Text("Verify")
+                        .font(pillFont)
+                    Image(systemName: "arrow.up.right")
+                        .font(pillFont)
+                }
             }
             .foregroundStyle(Theme.warn)
             .padding(.horizontal, 5)
@@ -406,8 +424,12 @@ private struct VerifyInlineButton: View {
         .fixedSize()
         .onHover { hover = $0 }
         .animation(Theme.quick, value: hover)
-        .help("Google requires account verification — click to open in browser")
-        .accessibilityLabel("Verify \(accountName) in browser")
+        .help(isVerifying
+              ? "Waiting for Google verification to take effect — click to re-open link"
+              : "Google requires account verification — click to open in browser")
+        .accessibilityLabel(isVerifying
+                            ? "Waiting for verification of \(accountName) — click to re-open link"
+                            : "Verify \(accountName) in browser")
     }
 }
 
@@ -427,6 +449,7 @@ struct AntigravityAccountDetails: View {
         let fiveLine = model.fiveHourLine(row)
         let sevenLine = model.sevenDayLine(row)
         let isProbing = model.probingSlots.contains(row.number) || row.usageFetchInFlight
+        let isVerifying = model.verifyingAccounts.contains(row.id)
 
         VStack(alignment: .leading, spacing: Theme.gap) {
             HStack(spacing: 6) {
@@ -445,7 +468,17 @@ struct AntigravityAccountDetails: View {
                 }
             }
 
-            if health != .healthy && !isProbing {
+            if let verifyURL = health.verificationURL, isVerifying {
+                StatusTag(text: "Waiting for verification…", tone: .warn)
+                Text("Checking Google automatically every few seconds…")
+                    .font(Theme.font(11))
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ChipButton(title: "Re-open Link", icon: "safari", tone: Theme.warn) {
+                    model.openVerification(accountID: row.id, url: verifyURL)
+                }
+                .help("Re-open Google's account verification page in your browser")
+            } else if health != .healthy && !isProbing {
                 StatusTag(text: health.label { Format.clock($0) }, tone: health.tone)
                 if let detail = health.detail {
                     Text(detail).font(Theme.font(11)).foregroundStyle(Theme.secondary)
@@ -453,7 +486,7 @@ struct AntigravityAccountDetails: View {
                 }
                 if let verifyURL = health.verificationURL {
                     ChipButton(title: "Verify in Browser", icon: "safari", tone: Theme.warn) {
-                        NSWorkspace.shared.open(verifyURL)
+                        model.openVerification(accountID: row.id, url: verifyURL)
                     }
                     .help("Open Google's account verification page in your browser")
                 }

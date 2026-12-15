@@ -1,4 +1,5 @@
 import AppKit
+import JustSwapCore
 import SwiftUI
 
 /// The app's mark: two comets swapping places around a flat coral core.
@@ -145,5 +146,117 @@ struct LogoMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityLabel("just swap")
+    }
+}
+
+/// Crisp template glyphs for each provider + composite Retina menu bar strip renderer.
+/// Rendering the full strip into one template `NSImage` avoids macOS `MenuBarExtra`
+/// dropping secondary `Image` views inside multi-segment `HStack` labels.
+enum MenuBarStripRenderer {
+    /// Draws a compact 8-ray Claude starburst mark inside `rect` (y-up CoreGraphics).
+    static func drawClaude(in ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        let cx = rect.midX, cy = rect.midY
+        let outer = min(rect.width, rect.height) * 0.46
+        let inner = outer * 0.16
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        ctx.setLineWidth(max(1.25, rect.width * 0.125))
+        ctx.setLineCap(.round)
+        for i in 0..<8 {
+            let angle = CGFloat(i) * (.pi / 4)
+            let dx = cos(angle), dy = sin(angle)
+            ctx.move(to: CGPoint(x: cx + dx * inner, y: cy + dy * inner))
+            ctx.addLine(to: CGPoint(x: cx + dx * outer, y: cy + dy * outer))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// Draws a crisp 4-point Antigravity/Gemini sparkle star inside `rect` (y-up CoreGraphics).
+    static func drawAntigravity(in ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        let cx = rect.midX, cy = rect.midY
+        let r = min(rect.width, rect.height) * 0.48
+        let c = r * 0.22
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: cx, y: cy + r))
+        path.addQuadCurve(to: CGPoint(x: cx + r, y: cy), control: CGPoint(x: cx + c, y: cy + c))
+        path.addQuadCurve(to: CGPoint(x: cx, y: cy - r), control: CGPoint(x: cx + c, y: cy - c))
+        path.addQuadCurve(to: CGPoint(x: cx - r, y: cy), control: CGPoint(x: cx - c, y: cy - c))
+        path.addQuadCurve(to: CGPoint(x: cx, y: cy + r), control: CGPoint(x: cx - c, y: cy + c))
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    /// Renders the menu bar item as one crisp template `NSImage` with per-provider icons
+    /// and the user's configured separator between every account segment.
+    static func render(logo: Bool, segments: [StatusTitle.Segment], separator: String) -> NSImage {
+        if segments.isEmpty {
+            return LogoArt.templateImage()
+        }
+
+        let height: CGFloat = 18
+        let logoSize: CGFloat = 15
+        let iconSize: CGFloat = 12
+        let logoGap: CGFloat = 5
+        let iconTextGap: CGFloat = 3
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black,
+        ]
+        let sepAttr = NSAttributedString(string: separator, attributes: attrs)
+        let sepWidth = ceil(sepAttr.size().width)
+
+        let segAttrs = segments.map { NSAttributedString(string: $0.text, attributes: attrs) }
+
+        var totalWidth: CGFloat = 0
+        if logo {
+            totalWidth += logoSize + logoGap
+        }
+        for (i, attr) in segAttrs.enumerated() {
+            if i > 0 { totalWidth += sepWidth }
+            totalWidth += iconSize + iconTextGap + ceil(attr.size().width)
+        }
+        totalWidth = max(logoSize, ceil(totalWidth))
+
+        let img = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            var x: CGFloat = 0
+
+            if logo {
+                let r = CGRect(x: x, y: (height - logoSize) / 2, width: logoSize, height: logoSize)
+                LogoArt.draw(in: ctx, rect: r, style: .template)
+                x += logoSize + logoGap
+            }
+
+            let textHeight = ceil(font.ascender - font.descender)
+            let textY = floor((height - textHeight) / 2)
+
+            for (i, seg) in segments.enumerated() {
+                if i > 0 {
+                    sepAttr.draw(at: NSPoint(x: x, y: textY))
+                    x += sepWidth
+                }
+                let iconRect = CGRect(x: x, y: (height - iconSize) / 2, width: iconSize, height: iconSize)
+                switch seg.provider {
+                case .claude: drawClaude(in: ctx, rect: iconRect)
+                case .antigravity: drawAntigravity(in: ctx, rect: iconRect)
+                }
+                x += iconSize + iconTextGap
+
+                let attr = segAttrs[i]
+                attr.draw(at: NSPoint(x: x, y: textY))
+                x += ceil(attr.size().width)
+            }
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = segments.map { "\($0.provider.title) \($0.text)" }.joined(separator: ", ")
+        return img
     }
 }

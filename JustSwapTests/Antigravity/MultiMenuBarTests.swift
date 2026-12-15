@@ -52,10 +52,24 @@ struct MultiMenuBarTests {
         ]
 
         let geminiFirst = StatusTitle.composeMulti(items, entries: entries, showAntigravity3P: false)
-        #expect(geminiFirst == StatusTitle(logo: false, text: "work · 42%  gem · 35%"))
+        #expect(geminiFirst == StatusTitle(
+            logo: false,
+            text: "work · 42% · gem · 35%",
+            segments: [
+                .init(provider: .claude, text: "work · 42%"),
+                .init(provider: .antigravity, text: "gem · 35%"),
+            ]
+        ))
 
         let with3P = StatusTitle.composeMulti(items, entries: entries, showAntigravity3P: true)
-        #expect(with3P == StatusTitle(logo: false, text: "work · 42%  gem · G 35% / 3P 80%"))
+        #expect(with3P == StatusTitle(
+            logo: false,
+            text: "work · 42% · gem · G 35% / 3P 80%",
+            segments: [
+                .init(provider: .claude, text: "work · 42%"),
+                .init(provider: .antigravity, text: "gem · G 35% / 3P 80%"),
+            ]
+        ))
     }
 
     @Test func composeMultiEmptyFallsBackToLogo() {

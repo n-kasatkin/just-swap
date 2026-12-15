@@ -183,14 +183,16 @@ struct StatusLabel: View {
     private static let glyph = LogoArt.templateImage()
 
     var body: some View {
-        let t = title
-        HStack(spacing: 4) {
-            if t.logo { Image(nsImage: Self.glyph) }
-            if let text = t.text { Text(text) }
+        let sep = TitleSeparator.resolve(choice: separator, custom: customSeparator)
+        let t = title(separator: sep)
+        if t.segments.isEmpty {
+            Image(nsImage: Self.glyph)
+        } else {
+            Image(nsImage: MenuBarStripRenderer.render(logo: t.logo, segments: t.segments, separator: sep))
         }
     }
 
-    private var title: StatusTitle {
+    private func title(separator resolvedSeparator: String) -> StatusTitle {
         let items = MenuBarItems(logo: logo, account: account, organization: organization,
                                  fiveHour: fiveHour, sevenDay: sevenDay)
         let vis = MenuBarAccountVisibility(pinnedJSON: pinnedJSON, hiddenJSON: hiddenJSON)
@@ -230,7 +232,7 @@ struct StatusLabel: View {
             items,
             entries: entries,
             showAntigravity3P: showAntigravity3P,
-            separator: TitleSeparator.resolve(choice: separator, custom: customSeparator)
+            separator: resolvedSeparator
         )
     }
 }

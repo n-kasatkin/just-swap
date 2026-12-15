@@ -83,8 +83,25 @@ public struct MenuBarEntry: Equatable, Sendable {
 }
 
 public struct StatusTitle: Equatable, Sendable {
+    public struct Segment: Equatable, Sendable {
+        public var provider: ActiveProvider
+        public var text: String
+
+        public init(provider: ActiveProvider, text: String) {
+            self.provider = provider
+            self.text = text
+        }
+    }
+
     public var logo: Bool
     public var text: String?
+    public var segments: [Segment]
+
+    public init(logo: Bool, text: String?, segments: [Segment] = []) {
+        self.logo = logo
+        self.text = text
+        self.segments = segments
+    }
 
     /// Composes the status item for the active slot, `separator` between
     /// every visible text part. A window without a reading shows "–"; with no
@@ -110,7 +127,7 @@ public struct StatusTitle: Equatable, Sendable {
     public static func composeMulti(_ items: MenuBarItems, entries: [MenuBarEntry],
                                     showAntigravity3P: Bool = false,
                                     separator: String = TitleSeparator.standard) -> StatusTitle {
-        var entryTexts: [String] = []
+        var segments: [Segment] = []
         for entry in entries {
             var parts: [String] = []
             if items.account, !entry.shortName.isEmpty { parts.append(entry.shortName) }
@@ -134,12 +151,11 @@ public struct StatusTitle: Equatable, Sendable {
                 if items.sevenDay { parts.append(percentValue(entry.primarySevenDay)) }
             }
             if !parts.isEmpty {
-                entryTexts.append(parts.joined(separator: separator))
+                segments.append(Segment(provider: entry.provider, text: parts.joined(separator: separator)))
             }
         }
-        let joiner = separator == " " ? " · " : "  "
-        let text = entryTexts.isEmpty ? nil : entryTexts.joined(separator: joiner)
-        return StatusTitle(logo: items.logo || text == nil, text: text)
+        let text = segments.isEmpty ? nil : segments.map(\.text).joined(separator: separator)
+        return StatusTitle(logo: items.logo || text == nil, text: text, segments: segments)
     }
 
     private static func percent(_ w: UsageWindow?) -> String {

@@ -199,4 +199,42 @@ struct AntigravityVaultTests {
         let backup1 = try #require(await vault.backupPayload(for: 1))
         #expect(backup1.refreshTokenFingerprint == cred1.refreshTokenFingerprint)
     }
+
+    @Test func selfSwitchPreservesFresherLiveToken() async throws {
+        let dir = try makeTempDir("agy-vault-self-switch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keychain = InMemoryAntigravityKeychain()
+        let vault = AntigravityVault(directory: dir, keychain: keychain, homeDirectory: dir)
+
+        let credOriginal = makeCredential(email: "one@example.com", refresh: "ref-1-v1", access: "acc-v1")
+        try await keychain.write(
+            service: vault.liveKeychainService,
+            account: vault.liveKeychainAccount,
+            value: credOriginal.encodedForKeychain()
+        )
+        _ = try await vault.addCurrent()
+
+        // Simulate agy rotating slot 1's live token while slot 1 remains active.
+        let credRotated = makeCredential(email: "one@example.com", refresh: "ref-1-rotated", access: "acc-rotated")
+        try await keychain.write(
+            service: vault.liveKeychainService,
+            account: vault.liveKeychainAccount,
+            value: credRotated.encodedForKeychain()
+        )
+
+        let result = try await vault.switchTo(slot: 1, trigger: "manual")
+        #expect(result.fromSlot == 1)
+        #expect(result.toSlot == 1)
+        #expect(result.stashedUnclaimedID == nil)
+
+        // Live Keychain and backup must both hold the fresher rotated token, not the older backup.
+        let liveAfter = try #require(await vault.liveCredentialPayload())
+        #expect(liveAfter.token.accessToken == "acc-rotated")
+        #expect(liveAfter.refreshTokenFingerprint == credRotated.refreshTokenFingerprint)
+
+        let backupAfter = try #require(await vault.backupPayload(for: 1))
+        #expect(backupAfter.token.accessToken == "acc-rotated")
+        #expect(backupAfter.refreshTokenFingerprint == credRotated.refreshTokenFingerprint)
+    }
 }

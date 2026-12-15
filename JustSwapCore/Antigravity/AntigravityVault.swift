@@ -530,6 +530,7 @@ public actor AntigravityVault {
             // Rollback tracking (executed in reverse order if any step fails).
             var outgoingBackupRollback: (account: String, previousValue: String?)?
             var wroteLiveKeychain = false
+            var skipLiveKeychainWrite = false
 
             do {
                 if let originalLive {
@@ -551,6 +552,11 @@ public actor AntigravityVault {
                             if let outIdx = state.accounts.firstIndex(where: { $0.number == outgoing.number }) {
                                 state.accounts[outIdx].loginExpiresAt = decodedLive.expiryDate
                                 state.accounts[outIdx].lastFingerprint = decodedLive.refreshTokenFingerprint
+                            }
+                            if outgoing.number == target.number {
+                                // Live Keychain already holds the fresher token for this slot;
+                                // keep it intact rather than overwriting with the pre-read backup.
+                                skipLiveKeychainWrite = true
                             }
                         } else if !force || outgoing == nil || outgoing?.email.lowercased() != decodedLive.canonicalEmail {
                             // Foreign live credential: stash safely to unclaimed/ without corrupting outgoing backup.
@@ -575,13 +581,15 @@ public actor AntigravityVault {
                     }
                 }
 
-                // Write target credential to live Keychain.
-                try await keychain.write(
-                    service: liveKeychainService,
-                    account: liveKeychainAccount,
-                    value: targetPayload.encodedForKeychain()
-                )
-                wroteLiveKeychain = true
+                // Write target credential to live Keychain unless self-switching with an already-matching live token.
+                if !skipLiveKeychainWrite {
+                    try await keychain.write(
+                        service: liveKeychainService,
+                        account: liveKeychainAccount,
+                        value: targetPayload.encodedForKeychain()
+                    )
+                    wroteLiveKeychain = true
+                }
 
                 // Commit updated active slot to accounts.json.
                 state.activeAccountNumber = target.number

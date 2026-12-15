@@ -588,7 +588,7 @@ public actor AntigravityUsageService {
 
     /// Probes one slot's usage via `agy usage --json`.
     /// For inactive slots, uses `vault.probeWithJournal` (atomic Keychain swap with crash journal),
-    /// respecting `settings.liveProcessPolicy` unless `force` is true.
+    /// never swapping the live Keychain while `agy` is running.
     @discardableResult
     public func refreshSlot(_ slot: Int, force: Bool = false) async throws -> AntigravityAccount {
         let currentNow = now()

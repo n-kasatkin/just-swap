@@ -456,12 +456,31 @@ final class AntigravityAppModel {
         refreshing = true
         refreshError = nil
         actionError = nil
+        notice = nil
+        rowErrors.removeAll()
         defer { refreshing = false }
         let ignoreDisabled = UserDefaults.standard.bool(forKey: AppPrefs.ignoreDisabled)
         do {
             let roster = try await usageService.refreshAll(ignoreDisabled: ignoreDisabled, force: true)
             applyRoster(roster)
+            coordinatorState = await coordinator.refreshSessionState()
             reloadHistoryAndLog()
+            if !roster.runningAgyPIDs.isEmpty {
+                let activeDrifted = roster.driftedLiveEmail != nil || roster.activeAccount?.foreignEmail != nil
+                let hasInactiveProbed = roster.accounts.contains {
+                    !$0.active && $0.isProbed(ignoringDisabled: ignoreDisabled)
+                }
+                if activeDrifted {
+                    notice = "Refresh paused while agy is running because the live Keychain differs from the active slot."
+                } else if hasInactiveProbed {
+                    if roster.activeAccount?.isProbed(ignoringDisabled: ignoreDisabled) == true
+                        && roster.activeAccount?.usageError == nil {
+                        notice = "Active account refreshed. Inactive accounts wait until agy closes to protect running sessions."
+                    } else {
+                        notice = "Inactive accounts wait until agy closes to protect running sessions."
+                    }
+                }
+            }
         } catch {
             refreshError = error.localizedDescription
         }

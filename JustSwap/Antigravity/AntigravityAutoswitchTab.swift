@@ -15,8 +15,7 @@ struct AntigravityAutoswitchTab: View {
 
         VStack(alignment: .leading, spacing: Theme.pad) {
             AntigravityLiveStateCard(model: model)
-            if !model.coordinatorState.sessions.isEmpty
-                || model.coordinatorState.pendingSwitch != nil
+            if model.coordinatorState.pendingSwitch != nil
                 || model.coordinatorState.actionRequiredMessage != nil {
                 AntigravitySessionsCard(model: model)
             }

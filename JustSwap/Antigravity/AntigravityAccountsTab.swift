@@ -27,8 +27,7 @@ struct AntigravityAccountsTab: View {
             if addOpen { AntigravityAddAccountMenu(model: model, open: $addOpen) }
             if let err = model.pageError { ErrorBanner(text: err) }
             if let warn = model.liveProcessWarning { ErrorBanner(text: warn) }
-            if !model.coordinatorState.sessions.isEmpty
-                || model.coordinatorState.pendingSwitch != nil
+            if model.coordinatorState.pendingSwitch != nil
                 || model.coordinatorState.actionRequiredMessage != nil {
                 AntigravitySessionsCard(model: model)
             }
@@ -166,76 +165,64 @@ struct AntigravitySessionsCard: View {
 
     var body: some View {
         let state = model.coordinatorState
-        Card {
-            HStack(spacing: Theme.gap) {
-                Text("Launch default").font(Theme.font(11)).foregroundStyle(Theme.secondary)
-                Text(model.label(forSlot: state.launchDefaultSlot))
-                    .font(Theme.font(11, .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
+        let actionMessage = state.actionRequiredMessage?.isEmpty == false ? state.actionRequiredMessage : nil
+        if state.pendingSwitch != nil || actionMessage != nil {
+            Card {
                 if let pending = state.pendingSwitch {
-                    StatusTag(text: "Pending → #\(pending.targetSlot)", tone: .warn)
-                    ChipButton(title: "Cancel", icon: "xmark") {
-                        Task { await model.cancelPendingSwitch() }
+                    HStack(spacing: Theme.gap) {
+                        Text("Switching to \(shortLabel(for: pending)) after current turn")
+                            .font(Theme.font(11, .medium))
+                            .foregroundStyle(Theme.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        ChipButton(title: "Cancel", icon: "xmark") {
+                            Task { await model.cancelPendingSwitch() }
+                        }
+                        .fixedSize()
                     }
                 }
-            }
 
-            if let delay = state.delayReason, !delay.isEmpty {
-                Text(delay)
-                    .font(Theme.font(10))
-                    .foregroundStyle(Theme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let action = state.actionRequiredMessage, !action.isEmpty, action != state.delayReason {
-                Text(action)
-                    .font(Theme.font(10))
-                    .foregroundStyle(Theme.bad)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !state.sessions.isEmpty {
-                Rectangle().fill(Theme.hairline).frame(height: 1)
-                ForEach(state.sessions) { session in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: Theme.gap) {
-                            Text(session.label)
-                                .font(Theme.font(11, .medium))
-                                .lineLimit(1)
-                            StatusTag(text: session.state.label, tone: session.state.tone)
+                if let action = actionMessage {
+                    let resumable = state.sessions.filter { $0.state == .actionRequired && $0.canResume }
+                    if resumable.count == 1, let session = resumable.first {
+                        HStack(alignment: .center, spacing: Theme.gap) {
+                            Text(action)
+                                .font(Theme.font(11))
+                                .foregroundStyle(Theme.bad)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
-                            if session.canResume {
-                                ChipButton(title: "Resume", icon: "play.fill", tone: Theme.accentInk) {
-                                    Task { await model.resumeSession(id: session.id) }
+                            ChipButton(title: "Resume", icon: "play.fill", tone: Theme.accentInk) {
+                                Task { await model.resumeSession(id: session.id) }
+                            }
+                            .fixedSize()
+                        }
+                    } else {
+                        Text(action)
+                            .font(Theme.font(11))
+                            .foregroundStyle(Theme.bad)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !resumable.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(resumable) { session in
+                                    ChipButton(title: "Resume \(session.label)", icon: "play.fill", tone: Theme.accentInk) {
+                                        Task { await model.resumeSession(id: session.id) }
+                                    }
+                                    .fixedSize()
                                 }
                             }
-                        }
-                        HStack(spacing: 6) {
-                            if let verifiedEmail = session.verifiedEmail {
-                                let prefix = session.verifiedSlot.map { "#\($0) · " } ?? ""
-                                Text("Account: \(prefix)\(verifiedEmail)")
-                                    .font(Theme.font(10)).foregroundStyle(Theme.secondary)
-                                    .lineLimit(1).truncationMode(.middle)
-                            } else {
-                                Text("Account: unverified")
-                                    .font(Theme.font(10)).foregroundStyle(Theme.muted)
-                            }
-                            if let pendingSlot = session.pendingTargetSlot {
-                                Text("→ #\(pendingSlot)")
-                                    .font(Theme.mono(10, .medium)).foregroundStyle(Theme.warn)
-                            }
-                        }
-                        if let reason = session.reason, !reason.isEmpty {
-                            Text(reason)
-                                .font(Theme.font(10))
-                                .foregroundStyle(session.state == .actionRequired ? Theme.bad : Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func shortLabel(for pending: AntigravityPendingSwitch) -> String {
+        if let acct = model.accounts.first(where: { $0.number == pending.targetSlot }) {
+            return "#\(pending.targetSlot) · \(acct.shortName)"
+        }
+        let prefix = pending.targetEmail.split(separator: "@").first.map(String.init) ?? pending.targetEmail
+        return prefix.isEmpty ? "#\(pending.targetSlot)" : "#\(pending.targetSlot) · \(prefix)"
     }
 }
 
@@ -636,6 +623,9 @@ struct AntigravityAccountActions: View {
     var body: some View {
         let busy = model.busySlots.contains(row.number) || model.listBusy
         let isProbing = model.probingSlots.contains(row.number)
+        let needsAgySync = row.active && model.coordinatorState.sessions.contains(where: {
+            $0.managedByHerdr && $0.verifiedEmail?.lowercased() != row.email.lowercased()
+        })
 
         VStack(alignment: .leading, spacing: 6) {
             FieldLine(label: "Alias") {
@@ -665,6 +655,10 @@ struct AntigravityAccountActions: View {
             HStack(spacing: 6) {
                 if !row.active {
                     ChipButton(title: "Switch to", icon: "arrow.left.arrow.right") {
+                        Task { await model.switchTo(slot: row.number) }
+                    }
+                } else if needsAgySync {
+                    ChipButton(title: "Sync to agy", icon: "arrow.triangle.2.circlepath") {
                         Task { await model.switchTo(slot: row.number) }
                     }
                 }

@@ -34,10 +34,18 @@ public struct AntigravityNoBrowserSession: Sendable {
 
 public protocol AntigravityCLIProtocol: Sendable {
     func usageJSON() async throws -> AntigravityUsage
+    func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?)
     func loginStatus() async throws -> String?
     func loginInteractive() async throws
     func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession
     func runningAgyPIDs() -> [Int32]
+}
+
+public extension AntigravityCLIProtocol {
+    func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
+        let usage = try await usageJSON()
+        return (usage, nil)
+    }
 }
 
 // MARK: - Process Scanner
@@ -174,6 +182,97 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
             throw AntigravityError.cliFailed(status: result.status, message: msg)
         }
         return try Self.parseUsageJSON(result.stdout, now: Date())
+    }
+
+    /// Builds an isolated environment that forces `agy` to use file-based token storage
+    /// under `home` instead of macOS Keychain and blocks any browser launch attempt.
+    public static func isolatedProbeEnvironment(
+        home: URL,
+        nobrowserDir: URL,
+        base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = base
+        env["HOME"] = home.path
+        env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 0"
+        env["BROWSER"] = "/usr/bin/false"
+        let existingPath = env["PATH"] ?? ""
+        env["PATH"] = existingPath.isEmpty
+            ? nobrowserDir.path
+            : "\(nobrowserDir.path):\(existingPath)"
+        env.removeValue(forKey: "ANTIGRAVITY_CONFIG_DIR")
+        env.removeValue(forKey: "XDG_CONFIG_HOME")
+        return env
+    }
+
+    /// Runs `agy usage --json` in a private temporary HOME directory using file-backed
+    /// OAuth token storage so the live macOS Keychain is never touched and no browser opens.
+    /// Returns the parsed usage and any refreshed credential JSON bytes written back by `agy`.
+    public func fetchUsageIsolated(
+        credentialJSON: Data
+    ) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
+        let exe = try resolveExecutable()
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("justswap-agy-probe-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(
+            at: tmpRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let homeDir = tmpRoot.appendingPathComponent("home", isDirectory: true)
+        try fm.createDirectory(
+            at: homeDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let tokenURL = homeDir
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("antigravity-cli", isDirectory: true)
+            .appendingPathComponent("antigravity-oauth-token")
+        try AntigravityAtomicIO.writePrivate(credentialJSON, to: tokenURL)
+
+        let nobrowserDir = tmpRoot.appendingPathComponent("nobrowser", isDirectory: true)
+        try fm.createDirectory(
+            at: nobrowserDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let shimScript = Data("#!/bin/sh\nexit 1\n".utf8)
+        for shimName in ["open", "xdg-open"] {
+            let shimURL = nobrowserDir.appendingPathComponent(shimName)
+            try shimScript.write(to: shimURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shimURL.path)
+        }
+
+        let probeEnv = Self.isolatedProbeEnvironment(
+            home: homeDir,
+            nobrowserDir: nobrowserDir,
+            base: environment
+        )
+        let result = try await runIsolatedProcess(
+            exe,
+            ["usage", "--json"],
+            environment: probeEnv,
+            currentDirectoryURL: tmpRoot,
+            timeout: 30,
+            cleanupDirectory: tmpRoot
+        )
+        guard result.status == 0 else {
+            let msg = Self.extractErrorMessage(result)
+            throw AntigravityError.cliFailed(status: result.status, message: msg)
+        }
+        let usage = try Self.parseUsageJSON(result.stdout, now: Date())
+        let updatedCredentialJSON: Data?
+        if let afterData = try? Data(contentsOf: tokenURL),
+           !afterData.isEmpty,
+           afterData != credentialJSON {
+            updatedCredentialJSON = afterData
+        } else {
+            updatedCredentialJSON = nil
+        }
+        return (usage, updatedCredentialJSON)
     }
 
     public func loginStatus() async throws -> String? {
@@ -344,6 +443,98 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
             case .failed(let rc, let m, _): throw AntigravityError.cliFailed(status: rc, message: m)
             case .decode(let m): throw AntigravityError.invalidUsagePayload(m)
             }
+        }
+    }
+
+    private func runIsolatedProcess(
+        _ exe: URL,
+        _ args: [String],
+        environment: [String: String],
+        currentDirectoryURL: URL,
+        timeout: TimeInterval,
+        cleanupDirectory: URL? = nil
+    ) async throws -> ProcessResult {
+        let controller = IsolatedProcessController()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let p = Process()
+                    p.executableURL = exe
+                    p.arguments = args
+                    p.environment = environment
+                    p.currentDirectoryURL = currentDirectoryURL
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    p.standardInput = FileHandle.nullDevice
+                    p.standardOutput = outPipe
+                    p.standardError = errPipe
+
+                    guard controller.register(p) else {
+                        if let cleanupDirectory {
+                            try? FileManager.default.removeItem(at: cleanupDirectory)
+                        }
+                        if controller.claim() {
+                            cont.resume(throwing: CancellationError())
+                        }
+                        return
+                    }
+
+                    do {
+                        try p.run()
+                    } catch {
+                        if let cleanupDirectory {
+                            try? FileManager.default.removeItem(at: cleanupDirectory)
+                        }
+                        if controller.claim() {
+                            cont.resume(throwing: AntigravityError.cliLaunch(error.localizedDescription))
+                        }
+                        return
+                    }
+
+                    let pid = p.processIdentifier
+                    self.trackPID(pid)
+                    if controller.isCancelled {
+                        controller.cancelAndTerminate()
+                    }
+                    let killer = DispatchWorkItem {
+                        guard controller.claim() else { return }
+                        if p.isRunning {
+                            p.terminate()
+                            DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                                if p.isRunning { kill(pid, SIGKILL) }
+                            }
+                        }
+                        cont.resume(throwing: AntigravityError.cliTimeout(seconds: timeout))
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+
+                    let group = DispatchGroup()
+                    group.enter()
+                    DispatchQueue.global().async {
+                        controller.stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+                    let stderr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.wait()
+                    p.waitUntilExit()
+                    killer.cancel()
+                    self.untrackPID(pid)
+                    if controller.claim() {
+                        if controller.isCancelled {
+                            if let cleanupDirectory {
+                                try? FileManager.default.removeItem(at: cleanupDirectory)
+                            }
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            cont.resume(returning: ProcessResult(status: p.terminationStatus, stdout: controller.stdout, stderr: stderr))
+                        }
+                    } else if let cleanupDirectory {
+                        try? FileManager.default.removeItem(at: cleanupDirectory)
+                    }
+                }
+            }
+        } onCancel: {
+            controller.cancelAndTerminate()
         }
     }
 
@@ -528,6 +719,49 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
             }
         }
         return nil
+    }
+}
+
+private final class IsolatedProcessController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var cancelled = false
+    private var process: Process?
+    var stdout = Data()
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+
+    func register(_ p: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        process = p
+        return true
+    }
+
+    func cancelAndTerminate() {
+        lock.lock()
+        cancelled = true
+        let p = process
+        lock.unlock()
+        guard let p, p.isRunning else { return }
+        p.terminate()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            if p.isRunning { kill(pid, SIGKILL) }
+        }
     }
 }
 

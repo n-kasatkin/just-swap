@@ -513,19 +513,22 @@ public struct AntigravityPendingSwitch: Sendable, Equatable {
     public var source: AntigravitySwitchSource
     public var reason: String
     public var queuedAt: Date
+    public var emergencyQuotaInterrupt: Bool
 
     public init(
         targetSlot: Int,
         targetEmail: String,
         source: AntigravitySwitchSource,
         reason: String,
-        queuedAt: Date
+        queuedAt: Date,
+        emergencyQuotaInterrupt: Bool = false
     ) {
         self.targetSlot = targetSlot
         self.targetEmail = targetEmail
         self.source = source
         self.reason = reason
         self.queuedAt = queuedAt
+        self.emergencyQuotaInterrupt = emergencyQuotaInterrupt
     }
 }
 
@@ -1007,6 +1010,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     public var liveProcessPolicy: AntigravityLiveProcessPolicy
     public var guardKeychainDrift: Bool
     public var restartHerdrSessions: Bool
+    public var autoContinueOnQuotaInterrupt: Bool
     /// One-time migration notice flag set when a legacy `"warn"` policy is decoded into `.smartSwitch`.
     public var warnMigrationNoticePending: Bool
 
@@ -1022,6 +1026,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         liveProcessPolicy: AntigravityLiveProcessPolicy = .smartSwitch,
         guardKeychainDrift: Bool = true,
         restartHerdrSessions: Bool = true,
+        autoContinueOnQuotaInterrupt: Bool = true,
         warnMigrationNoticePending: Bool = false
     ) {
         self.threshold = threshold
@@ -1035,6 +1040,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         self.liveProcessPolicy = liveProcessPolicy
         self.guardKeychainDrift = guardKeychainDrift
         self.restartHerdrSessions = restartHerdrSessions
+        self.autoContinueOnQuotaInterrupt = autoContinueOnQuotaInterrupt
         self.warnMigrationNoticePending = warnMigrationNoticePending
     }
 
@@ -1050,6 +1056,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         case liveProcessPolicy
         case guardKeychainDrift
         case restartHerdrSessions
+        case autoContinueOnQuotaInterrupt
         case warnMigrationNoticePending
     }
 
@@ -1077,6 +1084,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
 
         self.guardKeychainDrift = try c.decodeIfPresent(Bool.self, forKey: .guardKeychainDrift) ?? d.guardKeychainDrift
         self.restartHerdrSessions = try c.decodeIfPresent(Bool.self, forKey: .restartHerdrSessions) ?? d.restartHerdrSessions
+        self.autoContinueOnQuotaInterrupt = try c.decodeIfPresent(Bool.self, forKey: .autoContinueOnQuotaInterrupt) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1092,6 +1100,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         try c.encode(liveProcessPolicy, forKey: .liveProcessPolicy)
         try c.encode(guardKeychainDrift, forKey: .guardKeychainDrift)
         try c.encode(restartHerdrSessions, forKey: .restartHerdrSessions)
+        try c.encode(autoContinueOnQuotaInterrupt, forKey: .autoContinueOnQuotaInterrupt)
         if warnMigrationNoticePending {
             try c.encode(warnMigrationNoticePending, forKey: .warnMigrationNoticePending)
         }
@@ -1223,6 +1232,17 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 choices: nil,
                 help: "Resume verified idle Herdr agy panes by exact conversation ID in Smart switch mode."
             ),
+            ConfigSetting(
+                key: "antigravity.autoContinueOnQuotaInterrupt",
+                value: .bool(autoContinueOnQuotaInterrupt),
+                isSet: autoContinueOnQuotaInterrupt != d.autoContinueOnQuotaInterrupt,
+                kind: "bool",
+                default: .bool(d.autoContinueOnQuotaInterrupt),
+                min: nil,
+                max: nil,
+                choices: nil,
+                help: "Send a single continuation prompt to working sessions interrupted by a quota limit switch."
+            ),
         ]
     }
 
@@ -1296,6 +1316,13 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
             default:
                 throw AntigravityError.invalidSetting(key: key, reason: "Must be true or false")
             }
+        case "antigravity.autoContinueOnQuotaInterrupt":
+            switch trimmed.lowercased() {
+            case "true", "1", "yes", "on": autoContinueOnQuotaInterrupt = true
+            case "false", "0", "no", "off": autoContinueOnQuotaInterrupt = false
+            default:
+                throw AntigravityError.invalidSetting(key: key, reason: "Must be true or false")
+            }
         default:
             throw AntigravityError.invalidSetting(key: key, reason: "Unknown setting key")
         }
@@ -1317,6 +1344,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
             warnMigrationNoticePending = false
         case "antigravity.guardKeychainDrift": guardKeychainDrift = d.guardKeychainDrift
         case "antigravity.restartHerdrSessions": restartHerdrSessions = d.restartHerdrSessions
+        case "antigravity.autoContinueOnQuotaInterrupt": autoContinueOnQuotaInterrupt = d.autoContinueOnQuotaInterrupt
         default:
             throw AntigravityError.invalidSetting(key: key, reason: "Unknown setting key")
         }

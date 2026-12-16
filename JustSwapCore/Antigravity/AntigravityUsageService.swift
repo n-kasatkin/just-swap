@@ -587,8 +587,9 @@ public actor AntigravityUsageService {
     }
 
     /// Probes one slot's usage via `agy usage --json`.
-    /// For inactive slots, uses `vault.probeWithJournal` (atomic Keychain swap with crash journal),
-    /// never swapping the live Keychain while `agy` is running.
+    /// For inactive slots or when the live Keychain drifted from the active slot, runs an
+    /// isolated file-backed probe against the slot's Keychain backup without touching the live
+    /// `gemini` Keychain item (safe while interactive `agy` sessions are running).
     @discardableResult
     public func refreshSlot(_ slot: Int, force: Bool = false) async throws -> AntigravityAccount {
         let currentNow = now()
@@ -600,18 +601,14 @@ public actor AntigravityUsageService {
         let isActive = state.activeAccountNumber == slot
         let priorEntry = await store.entry(for: target.email)
 
-        if !force && !priorEntry.isDue(now: currentNow), priorEntry.decisionUsage(now: currentNow) != nil {
-            let roster = try await listAccounts()
-            if let existing = roster.accounts.first(where: { $0.number == slot }) {
-                return existing
-            }
-        }
-
-        // Never swap the live Keychain out from under a running agy session during background or manual probes.
-        if !isActive {
-            let pids = cli.runningAgyPIDs()
-            if !pids.isEmpty {
-                throw AntigravityError.liveProcessDeferred(pids: pids)
+        if !force && !priorEntry.isDue(now: currentNow) {
+            let hasDecision = priorEntry.decisionUsage(now: currentNow) != nil
+            let waitingForRetry = priorEntry.retryAt.map { currentNow < $0 } ?? false
+            if hasDecision || waitingForRetry {
+                let roster = try await listAccounts()
+                if let existing = roster.accounts.first(where: { $0.number == slot }) {
+                    return existing
+                }
             }
         }
 
@@ -626,29 +623,46 @@ public actor AntigravityUsageService {
             }
         }
 
-        let backupPayload = try? await vault.backupPayload(for: slot)
-        let fingerprint = backupPayload?.refreshTokenFingerprint ?? target.lastFingerprint
+        var fingerprint = (try? await vault.backupPayload(for: slot))?.refreshTokenFingerprint ?? target.lastFingerprint
 
         do {
-            let rawUsage: AntigravityUsage
+            let useIsolatedProbe: Bool
             if isActive {
                 let drift = try await vault.checkAndGuardKeychainDrift(reassert: false)
-                if drift.drifted {
-                    let pids = cli.runningAgyPIDs()
-                    if !pids.isEmpty {
-                        throw AntigravityError.liveProcessDeferred(pids: pids)
+                useIsolatedProbe = drift.drifted
+            } else {
+                useIsolatedProbe = true
+            }
+
+            let rawUsage: AntigravityUsage
+            if useIsolatedProbe {
+                let backup = try await vault.readSlotBackupRaw(slot: slot)
+                fingerprint = backup.fingerprint ?? fingerprint
+                let credentialJSON = try AntigravityVault.decodeBackupJSON(from: backup.raw)
+                let (usage, updatedJSON) = try await cli.fetchUsageIsolated(credentialJSON: credentialJSON)
+                rawUsage = usage
+                if let updatedJSON {
+                    if let updatedText = String(data: updatedJSON, encoding: .utf8),
+                       let updatedPayload = try? AntigravityCredentialPayload.decode(raw: updatedText),
+                       updatedPayload.canonicalEmail == target.email.lowercased() {
+                        fingerprint = updatedPayload.refreshTokenFingerprint
                     }
-                    // Live Keychain doesn't match active slot: probe safely via journal so we read this slot's quota.
-                    rawUsage = try await vault.probeWithJournal(slot: slot) { [cli] in
-                        try await cli.usageJSON()
+                    do {
+                        try await vault.updateSlotBackupIfFresher(
+                            slot: slot,
+                            email: target.email,
+                            updatedPayloadJSON: updatedJSON,
+                            originalRaw: backup.raw
+                        )
+                    } catch {
+                        await vault.appendLog(
+                            level: "WARNING",
+                            message: "Skipped persisting refreshed backup for slot \(slot) (\(target.email)): \(error.localizedDescription)"
+                        )
                     }
-                } else {
-                    rawUsage = try await cli.usageJSON()
                 }
             } else {
-                rawUsage = try await vault.probeWithJournal(slot: slot) { [cli] in
-                    try await cli.usageJSON()
-                }
+                rawUsage = try await cli.usageJSON()
             }
 
             let finishedNow = now()
@@ -730,6 +744,7 @@ public actor AntigravityUsageService {
             return lhs.number < rhs.number
         }
         for account in ordered where account.isProbed(ignoringDisabled: ignoreDisabled) {
+            if Task.isCancelled { break }
             if account.quarantine != nil && !force { continue }
             _ = try? await refreshSlot(account.number, force: force)
         }

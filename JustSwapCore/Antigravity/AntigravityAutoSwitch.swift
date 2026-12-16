@@ -149,9 +149,13 @@ public actor AntigravityAutoSwitchEngine {
     public nonisolated let cli: any AntigravityCLIProtocol
     public nonisolated let herdrRestarter: any AntigravityHerdrRestarting
     public nonisolated let coordinator: AntigravitySwitchCoordinator
+    private let detectExhaustion: @Sendable (_ since: Date, _ now: Date) -> AntigravityQuotaExhaustionSignal?
     private let now: @Sendable () -> Date
 
     private var state: PersistedState
+    private var lastWatchdogEventDate: Date
+    private var watchdogInFlight = false
+    private var watchdogEvictedAtBySlot: [Int: Date] = [:]
     private var pendingLeftContext: (fromSlot: Int, rawHeadroom: Double?)?
     private var loopTask: Task<Void, Never>?
     private var sleepTask: Task<Void, Never>?
@@ -165,6 +169,8 @@ public actor AntigravityAutoSwitchEngine {
         cli: any AntigravityCLIProtocol = AntigravityCLI(),
         herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter(),
         coordinator: AntigravitySwitchCoordinator? = nil,
+        logWatchdog: AntigravityLogWatchdog = AntigravityLogWatchdog(),
+        detectExhaustion: (@Sendable (_ since: Date, _ now: Date) -> AntigravityQuotaExhaustionSignal?)? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         onEvent: (@Sendable (AntigravityAutoEvent) async -> Void)? = nil
     ) {
@@ -179,7 +185,15 @@ public actor AntigravityAutoSwitchEngine {
             usageStore: usageService.store,
             now: now
         )
+        if let detectExhaustion {
+            self.detectExhaustion = detectExhaustion
+        } else {
+            self.detectExhaustion = { since, currentNow in
+                logWatchdog.detectRecentExhaustion(since: since, now: currentNow)
+            }
+        }
         self.now = now
+        self.lastWatchdogEventDate = now()
         self.onEventHandler = onEvent
         self.state = (try? AntigravityAtomicIO.readJSON(PersistedState.self, from: vault.autoswitchStateURL))
             ?? PersistedState()
@@ -213,6 +227,7 @@ public actor AntigravityAutoSwitchEngine {
 
     public func start() {
         guard loopTask == nil else { return }
+        lastWatchdogEventDate = max(lastWatchdogEventDate, now())
         loopTask = Task { [weak self] in
             await self?.runLoop()
         }
@@ -264,6 +279,209 @@ public actor AntigravityAutoSwitchEngine {
             leftSlot: leftSlot,
             leftRawHeadroom: leftRawHeadroom
         )
+        return outcome
+    }
+
+    /// Scans recent `agy` CLI logs for hard HTTP 429 / `RESOURCE_EXHAUSTED` quota errors while
+    /// interactive `agy` sessions are running, and triggers an emergency quota-interrupt switch
+    /// when a healthy alternative slot is available.
+    @discardableResult
+    public func checkQuotaExhaustionWatchdog(now overrideNow: Date? = nil) async -> AntigravitySwitchOutcome? {
+        guard !watchdogInFlight else { return nil }
+        watchdogInFlight = true
+        defer { watchdogInFlight = false }
+
+        let checkNow = overrideNow ?? now()
+        guard !cli.runningAgyPIDs().isEmpty else { return nil }
+
+        if let pending = await coordinator.currentState().pendingSwitch,
+           !pending.source.isAutomatic || pending.emergencyQuotaInterrupt {
+            return nil
+        }
+
+        guard let signal = detectExhaustion(lastWatchdogEventDate, checkNow),
+              signal.detectedAt >= lastWatchdogEventDate else {
+            return nil
+        }
+
+        // Advance watermark monotonically so the same log line never triggers twice.
+        lastWatchdogEventDate = max(
+            lastWatchdogEventDate,
+            max(signal.detectedAt, checkNow).addingTimeInterval(0.001)
+        )
+
+        let settings = (try? await vault.loadSettings()) ?? .defaults
+        guard var roster = try? await usageService.listAccounts(),
+              let initialActive = roster.activeAccount else {
+            return nil
+        }
+
+        // Force-refresh active slot and refresh due/eligible candidates via isolated probing.
+        _ = try? await usageService.refreshSlot(initialActive.number, force: true)
+        for acct in roster.accounts where acct.number != initialActive.number
+            && acct.isEnabled
+            && acct.quarantine == nil
+            && acct.hasStoredCredential
+            && (acct.health(for: settings.pool, now: checkNow).verificationURL == nil
+                || (acct.usageRetryAt ?? .distantPast) <= checkNow)
+        {
+            _ = try? await usageService.refreshSlot(acct.number, force: false)
+        }
+        roster = (try? await usageService.listAccounts()) ?? roster
+
+        guard let active = roster.activeAccount, active.number == initialActive.number else {
+            return nil
+        }
+
+        let evictionWindow = max(TimeInterval(settings.cooldownSeconds), 300.0)
+        watchdogEvictedAtBySlot = watchdogEvictedAtBySlot.filter { _, evictedAt in
+            checkNow.timeIntervalSince(evictedAt) < evictionWindow
+        }
+
+        let pool = settings.pool
+        let globalThreshold = settings.threshold
+        let weeklyThreshold = settings.weeklyThreshold
+        let activeRawHeadroom = active.usage.flatMap { AntigravitySwitchMath.rawHeadroom(for: $0, pool: pool) }
+
+        struct Candidate {
+            var account: AntigravityAccount
+            var binding: AntigravitySwitchMath.BindingBucket
+            var rawHeadroom: Double
+            var weeklyReset: Date?
+            var priority: Int { account.priority ?? 0 }
+            var isUnderAllLines: Bool { !binding.over }
+        }
+
+        let candidates: [Candidate] = roster.accounts.compactMap { acct in
+            guard acct.number != active.number,
+                  watchdogEvictedAtBySlot[acct.number] == nil,
+                  acct.isEnabled,
+                  acct.quarantine == nil,
+                  acct.hasStoredCredential,
+                  acct.usageError == nil,
+                  acct.health(for: pool, now: checkNow).verificationURL == nil,
+                  let usage = acct.usage,
+                  let binding = AntigravitySwitchMath.bindingBucket(
+                      for: usage,
+                      pool: pool,
+                      threshold: acct.threshold ?? globalThreshold,
+                      weeklyThreshold: weeklyThreshold,
+                      scale: globalThreshold
+                  ),
+                  let rawHeadroom = AntigravitySwitchMath.rawHeadroom(for: usage, pool: pool),
+                  rawHeadroom > 0 else {
+                return nil
+            }
+            return Candidate(
+                account: acct,
+                binding: binding,
+                rawHeadroom: rawHeadroom,
+                weeklyReset: AntigravitySwitchMath.weeklyResetDate(for: usage, pool: pool)
+            )
+        }
+
+        let chosen: Candidate?
+        switch settings.strategy {
+        case "priority-consume-first":
+            chosen = candidates
+                .filter(\.isUnderAllLines)
+                .sorted { lhs, rhs in
+                    if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                    let lr = lhs.weeklyReset ?? .distantFuture
+                    let rr = rhs.weeklyReset ?? .distantFuture
+                    if lr != rr { return lr < rr }
+                    if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
+                        return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
+                    }
+                    return lhs.account.number < rhs.account.number
+                }
+                .first
+        case "consume-first":
+            let underLine = candidates
+                .filter(\.isUnderAllLines)
+                .sorted { lhs, rhs in
+                    let lr = lhs.weeklyReset ?? .distantFuture
+                    let rr = rhs.weeklyReset ?? .distantFuture
+                    if lr != rr { return lr < rr }
+                    if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
+                        return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
+                    }
+                    return lhs.account.number < rhs.account.number
+                }
+            chosen = underLine.first ?? candidates.sorted { lhs, rhs in
+                let lr = lhs.weeklyReset ?? .distantFuture
+                let rr = rhs.weeklyReset ?? .distantFuture
+                if lr != rr { return lr < rr }
+                if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
+                return lhs.account.number < rhs.account.number
+            }.first
+        default: // "best" & "weekly-first" emergency ordering
+            chosen = candidates.sorted { lhs, rhs in
+                if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
+                    return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
+                }
+                if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
+                return lhs.account.number < rhs.account.number
+            }.first
+        }
+
+        guard let target = chosen else {
+            let msg = "Quota exhaustion detected (\(signal.reason)), but no healthy alternative slot is available; leaving sessions untouched"
+            await vault.appendLog(level: "WARNING", message: msg)
+            _ = await publish(.noSwitch(
+                timestamp: checkNow,
+                reason: "quota-exhausted-no-candidate",
+                detail: msg
+            ))
+            return .noChange(reason: "no-healthy-alternative")
+        }
+
+        await vault.appendLog(
+            level: "INFO",
+            message: "Quota exhaustion detected (\(signal.reason)); requesting emergency switch to slot \(target.account.number)"
+        )
+        let outcome = await coordinator.requestSwitch(
+            toSlot: target.account.number,
+            source: .automatic(trigger: "quota-exhausted"),
+            emergencyQuotaInterrupt: true
+        )
+
+        switch outcome {
+        case .switched(let coordinated):
+            pendingLeftContext = nil
+            _ = await recordAutomaticSwitch(
+                coordinated: coordinated,
+                trigger: "quota-exhausted",
+                timestamp: checkNow,
+                leftSlot: active.number,
+                leftRawHeadroom: activeRawHeadroom
+            )
+        case .deferred(let reason, let runningPIDs, _):
+            pendingLeftContext = (fromSlot: active.number, rawHeadroom: activeRawHeadroom)
+            _ = await publish(.deferred(
+                timestamp: checkNow,
+                reason: reason,
+                runningPIDs: runningPIDs
+            ))
+        case .supersededByManual:
+            pendingLeftContext = nil
+            _ = await publish(.noSwitch(
+                timestamp: checkNow,
+                reason: "manual-pending",
+                detail: "Manual switch is pending"
+            ))
+        case .noChange(let reason):
+            pendingLeftContext = nil
+            _ = await publish(.noSwitch(
+                timestamp: checkNow,
+                reason: reason,
+                detail: nil
+            ))
+        case .failed(let message):
+            pendingLeftContext = nil
+            _ = await publish(.error(timestamp: now(), message: message))
+        }
+
         return outcome
     }
 
@@ -463,7 +681,7 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        // Eligible for probing. Selection also requires a usable quota reading.
+        // Eligible for selection (requires no active verification gate).
         @Sendable func eligible(_ item: EvaluatedSlot) -> Bool {
             item.account.number != active.number
                 && item.account.isEnabled
@@ -471,7 +689,17 @@ public actor AntigravityAutoSwitchEngine {
                 && item.account.hasStoredCredential
                 && item.account.health(for: pool).verificationURL == nil
         }
+        // Eligible for isolated probing, including verification-flagged slots whose retryAt is due.
+        @Sendable func probeable(_ item: EvaluatedSlot) -> Bool {
+            item.account.number != active.number
+                && item.account.isEnabled
+                && item.account.quarantine == nil
+                && item.account.hasStoredCredential
+                && (item.account.health(for: pool).verificationURL == nil
+                    || (item.account.usageRetryAt ?? .distantPast) <= tickNow)
+        }
         let peers = evaluatedAll.filter(eligible)
+        let probeablePeers = evaluatedAll.filter(probeable)
         let candidates = peers.filter { $0.binding != nil && $0.account.usageError == nil }
 
         // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
@@ -740,7 +968,7 @@ public actor AntigravityAutoSwitchEngine {
         let prepare = !skipRefresh && settings.liveProcessPolicy == .smartSwitch
             && settings.restartHerdrSessions && !roster.runningAgyPIDs.isEmpty
             && (isEmergency || activeOverLine)
-        let stale = peers.first {
+        let stale = probeablePeers.first {
             ($0.binding == nil || $0.account.usageError != nil) && ($0.account.usageRetryAt ?? .distantPast) <= tickNow
                 && tickNow.timeIntervalSince($0.account.lastAttemptAt ?? .distantPast) >= 300
         }
@@ -779,7 +1007,7 @@ public actor AntigravityAutoSwitchEngine {
                           evaluate(current).binding?.over == true || (activeUnhealthyFailover && current.usage == nil)
                     else { return nil }
                 }
-                for peer in before.accounts.map(evaluate).filter(eligible) {
+                for peer in before.accounts.map(evaluate).filter(probeable) {
                     try Task.checkCancellation()
                     if let retry = peer.account.usageRetryAt, retry > tickNow { continue }
                     _ = try? await usageService.refreshSlot(peer.account.number, force: false)
@@ -845,7 +1073,14 @@ public actor AntigravityAutoSwitchEngine {
         leftSlot: Int?,
         leftRawHeadroom: Double?
     ) async -> AntigravityAutoEvent {
-        // Start cooldown only on a confirmed switch.
+        // Start cooldown only on a confirmed switch and advance watchdog watermark past the switch.
+        lastWatchdogEventDate = max(
+            lastWatchdogEventDate,
+            max(timestamp, now()).addingTimeInterval(0.001)
+        )
+        if trigger == "quota-exhausted", let leftSlot {
+            watchdogEvictedAtBySlot[leftSlot] = timestamp
+        }
         state.lastSwitchAt = timestamp
         state.lastLeftSlot = leftSlot
         state.lastLeftRawHeadroom = leftRawHeadroom

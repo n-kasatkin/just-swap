@@ -43,6 +43,8 @@ final class AntigravityAppModel {
     @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var coordinatorTask: Task<Void, Never>?
+    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var isReconcilingTick = false
     @ObservationIgnored private var verificationTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var loadInFlight = false
     @ObservationIgnored private var reloadQueued = false
@@ -144,6 +146,10 @@ final class AntigravityAppModel {
             await model.reload()
         }
         schedule(every: 2, tolerance: 0.5) { model in
+            guard !model.isReconcilingTick else { return }
+            model.isReconcilingTick = true
+            defer { model.isReconcilingTick = false }
+
             if model.coordinatorState.pendingSwitch != nil {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
                     if case .switched(let res) = outcome, !res.source.isAutomatic {
@@ -151,7 +157,25 @@ final class AntigravityAppModel {
                             model.notice = res.warnings.joined(separator: " · ")
                         }
                         await model.reloadAll()
+                        let switchedSlot = res.switchResult.toSlot
+                        Task { @MainActor [weak model] in
+                            await model?.refreshSlot(switchedSlot)
+                        }
                     }
+                }
+            }
+
+            let pending = await model.coordinator.currentState().pendingSwitch
+            let canRunWatchdog = pending == nil
+                || (pending?.source.isAutomatic == true && pending?.emergencyQuotaInterrupt == false)
+            if model.autoEnabled && model.autoswitchAvailable && canRunWatchdog {
+                let task = Task { [engine = model.engine] in
+                    _ = await engine.checkQuotaExhaustionWatchdog()
+                }
+                model.watchdogTask = task
+                await task.value
+                if model.watchdogTask == task {
+                    model.watchdogTask = nil
                 }
             }
         }
@@ -167,6 +191,8 @@ final class AntigravityAppModel {
         eventTask = nil
         coordinatorTask?.cancel()
         coordinatorTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
         cancelAllVerificationPolling()
         noBrowserSession?.cancel()
         noBrowserSession = nil
@@ -222,6 +248,8 @@ final class AntigravityAppModel {
             autoStatus = .starting
             Task { await eng.start() }
         } else {
+            watchdogTask?.cancel()
+            watchdogTask = nil
             autoStatus = .stopped
             nextPollAt = nil
             Task {
@@ -410,6 +438,7 @@ final class AntigravityAppModel {
             "antigravity.pool",
             "antigravity.liveProcessPolicy",
             "antigravity.restartHerdrSessions",
+            "antigravity.autoContinueOnQuotaInterrupt",
         ]
         return settings.filter {
             $0.section != SettingsLayout.autoswitchSection && !autoswitchTabKeys.contains($0.key)
@@ -465,22 +494,6 @@ final class AntigravityAppModel {
             applyRoster(roster)
             coordinatorState = await coordinator.refreshSessionState()
             reloadHistoryAndLog()
-            if !roster.runningAgyPIDs.isEmpty {
-                let activeDrifted = roster.driftedLiveEmail != nil || roster.activeAccount?.foreignEmail != nil
-                let hasInactiveProbed = roster.accounts.contains {
-                    !$0.active && $0.isProbed(ignoringDisabled: ignoreDisabled)
-                }
-                if activeDrifted {
-                    notice = "Refresh paused while agy is running because the live Keychain differs from the active slot."
-                } else if hasInactiveProbed {
-                    if roster.activeAccount?.isProbed(ignoringDisabled: ignoreDisabled) == true
-                        && roster.activeAccount?.usageError == nil {
-                        notice = "Active account refreshed. Inactive accounts wait until agy closes to protect running sessions."
-                    } else {
-                        notice = "Inactive accounts wait until agy closes to protect running sessions."
-                    }
-                }
-            }
         } catch {
             refreshError = error.localizedDescription
         }
@@ -545,16 +558,13 @@ final class AntigravityAppModel {
                 var refreshed: AntigravityAccount?
                 do {
                     refreshed = try await self.usageService.refreshSlot(slot, force: true)
-                } catch AntigravityError.liveProcessDeferred(let pids) {
-                    guard !Task.isCancelled else { return }
-                    self.rowErrors[slot] = AntigravityError.liveProcessDeferred(pids: pids).localizedDescription
-                    return
                 } catch {
                     // Keep polling silently while verification propagates; reload reflects stored health.
                 }
                 guard !Task.isCancelled else { return }
                 await self.reload()
                 if refreshed != nil {
+                    self.rowErrors[slot] = nil
                     self.reloadHistoryAndLog()
                 }
                 guard !Task.isCancelled else { return }
@@ -673,10 +683,12 @@ final class AntigravityAppModel {
     }
 
     func switchTo(slot: Int) async {
+        var switchedSlot: Int?
         await runSlotAction(slot) {
             let outcome = await self.coordinator.requestSwitch(toSlot: slot, source: .manual)
             switch outcome {
             case .switched(let res):
+                switchedSlot = res.switchResult.toSlot
                 if !res.warnings.isEmpty {
                     self.notice = res.warnings.joined(separator: " · ")
                 } else {
@@ -689,6 +701,11 @@ final class AntigravityAppModel {
                 break
             case .failed(let message):
                 throw AntigravityError.ioFailed(message)
+            }
+        }
+        if let switchedSlot {
+            Task { @MainActor [weak self] in
+                await self?.refreshSlot(switchedSlot)
             }
         }
     }

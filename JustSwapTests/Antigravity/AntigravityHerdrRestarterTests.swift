@@ -274,7 +274,7 @@ struct AntigravityHerdrRestarterTests {
         #expect(manualSnap.modeFound == true)
 
         let scrollbackNoiseSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
-            "[Approval required] old prompt\nauto mode · account: stale\nline1\nline2\nline3\nline4"
+            "[Approval required] old prompt\nauto mode · account: stale\nline1\nline2\nline3\nline4\nline5\nline6"
         )
         #expect(scrollbackNoiseSnap.mode == nil)
         #expect(scrollbackNoiseSnap.modeFound == false)
@@ -380,5 +380,141 @@ struct AntigravityHerdrRestarterTests {
         #expect(stuckResult.restartedCount == 0)
         #expect(stuckResult.failedPanes.count == 1)
         #expect(stuckResult.failedPanes[0].reason.contains("did not exit cleanly"))
+    }
+
+    @Test("Preserves flags, guards ctrl+d via process-info, and auto-recreates tab on agent_pane_not_found")
+    func preservesExtraFlagsAndFallsBackToCtrlDWhenStatusShifts() async {
+        let extracted = AntigravityHerdrRestarter.extractPreservedFlags(
+            fromCommandLine: #"agy --conversation old-conv -r other --mode auto --dangerously-skip-permissions --model gemini-3-pro --effort=high --add-dir /tmp/one --add-dir "/tmp/two dir""#
+        )
+        #expect(extracted == ["--model", "gemini-3-pro", "--effort", "high", "--add-dir", "/tmp/one", "--add-dir", "/tmp/two dir"])
+
+        let resumeArgs = AntigravityHerdrRestarter.resumeArguments(
+            conversationID: "conv-new",
+            executionMode: "auto",
+            extraArgs: extracted + ["--resume", "ignored", "--mode", "plan"]
+        )
+        #expect(resumeArgs == [
+            "--conversation=conv-new",
+            "--mode", "auto",
+            "--model", "gemini-3-pro",
+            "--effort", "high",
+            "--add-dir", "/tmp/one",
+            "--add-dir", "/tmp/two dir",
+        ])
+
+        final class CommandLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var listCount = 0
+            var calls: [(exe: String, args: [String])] = []
+            func append(exe: String, args: [String]) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                calls.append((exe, args))
+                if args == ["agent", "list"] { listCount += 1 }
+                return listCount
+            }
+            func allCalls() -> [(exe: String, args: [String])] {
+                lock.lock()
+                defer { lock.unlock() }
+                return calls
+            }
+        }
+
+        // 1. Real herdr `process_info.foreground_processes` confirms `agy` is still foreground ->
+        // preserves extra flags, sends ctrl+d, captures workspace_id & terminal_title_stripped,
+        // and recovers via `herdr tab create` when `agent start` hits `agent_pane_not_found`.
+        let log = CommandLog()
+        let initialWorkingJSON = #"{"result":{"agents":[{"pane_id":"w1:p5","agent":"agy","cwd":"/tmp/work","workspace_id":"ws-42","terminal_title_stripped":"my-tab","agent_status":"working","agent_session":{"value":"conv-work-5"}}]}}"#
+        let shiftedStatusJSON = #"{"result":{"agents":[{"pane_id":"w1:p5","agent":"agy","agent_status":"unknown","agent_session":{"value":"conv-work-5"}}]}}"#
+        let emptyJSON = #"{"result":{"agents":[]}}"#
+        let agyProcessInfoJSON = #"{"id":"cli:pane:process_info","result":{"process_info":{"foreground_process_group_id":1676,"foreground_processes":[{"argv":["/Users/x/.gemini/antigravity-cli/bin/agy","--conversation","conv-work-5","--model","gemini-3-pro","--effort","medium","--add-dir","/tmp/a","--add-dir","/tmp/b"],"argv0":"agy","cmdline":"agy --model gemini-3-pro","cwd":"/tmp/work","name":"agy","pid":1676}],"pane_id":"w1:p5","shell_pid":1550}},"type":"pane_process_info"}"#
+        let paneNotFoundErr = #"{"error":{"code":"agent_pane_not_found","message":"agent target pane w1:p5 not found"}}"#
+        let tabCreateJSON = #"{"result":{"root_pane":{"pane_id":"w1:p99"}}}"#
+
+        let restarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            commandRunner: { exe, args, _ in
+                let listCount = log.append(exe: exe.path, args: args)
+                if args == ["agent", "list"] {
+                    let payload = listCount == 1 ? initialWorkingJSON : (listCount == 2 ? shiftedStatusJSON : emptyJSON)
+                    return ProcessResult(status: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                if args == ["pane", "process-info", "--pane", "w1:p5"] {
+                    return ProcessResult(status: 0, stdout: Data(agyProcessInfoJSON.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    return ProcessResult(status: 0, stdout: Data("auto mode · gemini-3-pro".utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["agent", "start"] && args.contains("w1:p5") {
+                    return ProcessResult(status: 1, stdout: Data(paneNotFoundErr.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["tab", "create"] {
+                    return ProcessResult(status: 0, stdout: Data(tabCreateJSON.utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+
+        let stopped = await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "w1:p5", conversationID: "conv-work-5", status: "working")],
+            allowInterruptWorking: true
+        )
+        #expect(stopped.restartedCount == 1)
+        #expect(stopped.restartedPanes[0].extraArgs == ["--model", "gemini-3-pro", "--effort", "medium", "--add-dir", "/tmp/a", "--add-dir", "/tmp/b"])
+        #expect(stopped.restartedPanes[0].workspaceID == "ws-42")
+        #expect(stopped.restartedPanes[0].tabLabel == "my-tab")
+        #expect(stopped.restartedPanes[0].cwd == "/tmp/work")
+
+        let launched = await restarter.launchAgyPanes(stopped.restartedPanes)
+        #expect(launched.restartedCount == 1)
+        #expect(launched.restartedPanes[0].paneID == "w1:p99")
+
+        let calls = log.allCalls()
+        #expect(calls.contains { $0.args == ["pane", "send-keys", "w1:p5", "ctrl+d"] })
+        #expect(!calls.contains { $0.exe == "/bin/ps" })
+        #expect(calls.contains {
+            $0.args == ["tab", "create", "--no-focus", "--workspace", "ws-42", "--cwd", "/tmp/work", "--label", "my-tab"]
+        })
+        let retryStartCall = calls.first { $0.args.prefix(2) == ["agent", "start"] && $0.args.contains("w1:p99") }?.args
+        #expect(retryStartCall?.contains("--model") == true)
+        #expect(retryStartCall?.contains("gemini-3-pro") == true)
+        #expect(retryStartCall?.contains("--effort") == true)
+        #expect(retryStartCall?.contains("medium") == true)
+        #expect(retryStartCall?.contains("/tmp/a") == true)
+        #expect(retryStartCall?.contains("/tmp/b") == true)
+
+        // 2. When `process-info` reports only `zsh` in foreground (agy already exited to shell),
+        // `ctrl+d` MUST NOT be sent (avoiding closing the shell pane).
+        let shellLog = CommandLog()
+        let zshProcessInfoJSON = #"{"id":"cli:pane:process_info","result":{"process_info":{"foreground_process_group_id":1550,"foreground_processes":[{"argv":["-zsh"],"argv0":"-zsh","cmdline":"-zsh","cwd":"/tmp/work","name":"zsh","pid":1550}],"pane_id":"w1:p5","shell_pid":1550}},"type":"pane_process_info"}"#
+        let shellRestarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            commandRunner: { exe, args, _ in
+                let listCount = shellLog.append(exe: exe.path, args: args)
+                if args == ["agent", "list"] {
+                    let payload = listCount == 1 ? initialWorkingJSON : (listCount == 2 ? shiftedStatusJSON : emptyJSON)
+                    return ProcessResult(status: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                if args == ["pane", "process-info", "--pane", "w1:p5"] {
+                    return ProcessResult(status: 0, stdout: Data(zshProcessInfoJSON.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    return ProcessResult(status: 0, stdout: Data("auto mode · gemini-3-pro".utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+
+        let shellStopped = await shellRestarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "w1:p5", conversationID: "conv-work-5", pid: 1676, status: "working")],
+            allowInterruptWorking: true
+        )
+        #expect(shellStopped.restartedCount == 1)
+        let shellCalls = shellLog.allCalls()
+        #expect(!shellCalls.contains { $0.args == ["pane", "send-keys", "w1:p5", "ctrl+d"] })
+        #expect(!shellCalls.contains { $0.exe == "/bin/ps" })
     }
 }

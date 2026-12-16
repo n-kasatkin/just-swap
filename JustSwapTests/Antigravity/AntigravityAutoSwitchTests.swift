@@ -34,10 +34,31 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     }
 
     var probeUsage: AntigravityUsage?
+    private var isolatedCalls = 0
+    private var liveCalls = 0
+
+    func isolatedProbeCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return isolatedCalls
+    }
+
+    func liveProbeCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return liveCalls
+    }
 
     func usageJSON() async throws -> AntigravityUsage {
+        lock.withLock { liveCalls += 1 }
         if let probeUsage { return probeUsage }
         throw AntigravityError.cliFailed(status: 1, message: "unexpected live probe in unit test")
+    }
+
+    func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
+        lock.withLock { isolatedCalls += 1 }
+        let usage = try await usageJSON()
+        return (usage, nil)
     }
 
     func loginStatus() async throws -> String? { nil }
@@ -138,6 +159,7 @@ private struct TestHarness {
             usageService: usageService,
             cli: cli,
             herdrRestarter: herdr,
+            logWatchdog: AntigravityLogWatchdog(homeDirectory: dir),
             now: { clock.now() }
         )
 
@@ -395,7 +417,7 @@ struct AntigravityAutoSwitchTests {
         })
     }
 
-    @Test func deferredProbeOnDriftedActiveSlotDoesNotRecordFailure() async throws {
+    @Test func driftedActiveSlotProbesViaIsolatedCLIWithoutDeferring() async throws {
         let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
         defer { h.cleanup() }
 
@@ -410,18 +432,93 @@ struct AntigravityAutoSwitchTests {
             value: driftedCred.encodedForKeychain()
         )
         h.cli.setRunningPIDs([7777])
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 25, geminiWeeklyUsed: 15, geminiWeeklyReset: nil, now: h.clock.now())
 
-        do {
-            _ = try await h.usageService.refreshSlot(1, force: true)
-            Issue.record("Expected liveProcessDeferred")
-        } catch AntigravityError.liveProcessDeferred(let pids) {
-            #expect(pids == [7777])
-        }
+        let updated = try await h.usageService.refreshSlot(1, force: true)
+        #expect(updated.usage?.gemini.fiveHour?.usedPct == 25)
+        #expect(h.cli.isolatedProbeCount() == 1)
+
+        // Live Keychain remains untouched (still holding the drifted credential).
+        let liveRaw = try await h.keychain.read(service: h.vault.liveKeychainService, account: h.vault.liveKeychainAccount)
+        let livePayload = try AntigravityCredentialPayload.decode(raw: try #require(liveRaw))
+        #expect(livePayload.canonicalEmail == "b@ex.com")
 
         let entry = await h.store.entry(for: "a@ex.com")
         #expect(entry.lastError == nil)
         #expect(entry.retryAt == nil)
         #expect(entry.leaseOwner == nil)
         #expect(entry.quarantine == nil)
+    }
+
+    @Test("Quota exhaustion watchdog force-refreshes active slot, triggers once per signal, and blocks ping-pong to recently evicted slot")
+    func quotaExhaustionWatchdogTriggersOnceAndSkipsWhenNoHealthyAlternative() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+
+        let logDir = h.dir.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("cli-watchdog.log")
+
+        let t0 = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 50, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: t0))
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0)
+
+        h.cli.setRunningPIDs([9001])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-429", pid: 9001, status: "working")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        // Write a recent RESOURCE_EXHAUSTED 429 line in local glog format.
+        func glogStamp(_ date: Date) -> String {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = .current
+            let c = cal.dateComponents([.month, .day, .hour, .minute, .second], from: date)
+            return String(format: "E%02d%02d %02d:%02d:%02d.000000", c.month!, c.day!, c.hour!, c.minute!, c.second!)
+        }
+
+        h.clock.advance(by: 5)
+        let firstSignalTime = h.clock.now()
+        let firstLine = "\(glogStamp(firstSignalTime)) 9001 client.go:42] RESOURCE_EXHAUSTED: code 429\n"
+        try Data(firstLine.utf8).write(to: logURL)
+        try FileManager.default.setAttributes([.modificationDate: firstSignalTime], ofItemAtPath: logURL.path)
+
+        let firstOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: firstSignalTime)
+        if case .switched(let res) = firstOutcome {
+            #expect(res.switchResult.toSlot == 2)
+            #expect(res.source == .automatic(trigger: "quota-exhausted"))
+        } else {
+            Issue.record("Expected emergency watchdog switch to slot 2, got \(String(describing: firstOutcome))")
+        }
+        #expect(h.cli.liveProbeCount() == 1)
+        #expect((await h.herdr.recordedStopCalls()).first?.allowInterruptWorking == true)
+        #expect((await h.herdr.recordedSubmittedPrompts()).count == 1)
+
+        // Calling again with the same signal timestamp (even if file mtime advances) must NOT re-trigger.
+        h.cli.setRunningPIDs([9002])
+        h.clock.advance(by: 2)
+        try FileManager.default.setAttributes([.modificationDate: h.clock.now()], ofItemAtPath: logURL.path)
+        let duplicateOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now())
+        #expect(duplicateOutcome == nil)
+        #expect((await h.herdr.recordedStopCalls()).count == 1)
+
+        // Even if recently evicted slot 1 still shows healthy cached headroom (20% used),
+        // watchdog must exclude it within the eviction window to prevent 1 -> 2 -> 1 -> 2 ping-pong.
+        h.clock.advance(by: 10)
+        let secondSignalTime = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 20, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: secondSignalTime))
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-429", pid: 9002, status: "working")
+        ]))
+        let secondLine = firstLine + "\(glogStamp(secondSignalTime)) 9002 client.go:42] RESOURCE_EXHAUSTED: quota exceeded\n"
+        try Data(secondLine.utf8).write(to: logURL)
+        try FileManager.default.setAttributes([.modificationDate: secondSignalTime], ofItemAtPath: logURL.path)
+
+        let noCandidateOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: secondSignalTime)
+        #expect(noCandidateOutcome == .noChange(reason: "no-healthy-alternative"))
+        #expect(h.cli.liveProbeCount() == 2)
+        #expect((try await h.vault.loadState()).activeAccountNumber == 2)
+        #expect((await h.herdr.recordedStopCalls()).count == 1)
     }
 }

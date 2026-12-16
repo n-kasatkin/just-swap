@@ -24,7 +24,7 @@ struct AntigravityAutoswitchTab: View {
             CollapsibleSection(
                 title: "Controls",
                 count: activeControls(controlSettings),
-                total: controlSettings.count + 4,
+                total: controlSettings.count + 5,
                 expanded: $showControls
             ) {
                 ToggleCard(
@@ -80,6 +80,7 @@ struct AntigravityAutoswitchTab: View {
             + (model.setting(AntigravityStrategyCard.key)?.isSet == true ? 1 : 0)
             + (model.setting(AntigravityRunningSessionsCard.policyKey)?.isSet == true ? 1 : 0)
             + (model.setting(AntigravityRunningSessionsCard.herdrKey)?.isSet == true ? 1 : 0)
+            + (model.setting(AntigravityRunningSessionsCard.autoContinueKey)?.isSet == true ? 1 : 0)
             + keys.filter(\.isSet).count
     }
 }
@@ -205,12 +206,14 @@ struct AntigravityStrategyCard: View {
 struct AntigravityRunningSessionsCard: View {
     static let policyKey = "antigravity.liveProcessPolicy"
     static let herdrKey = "antigravity.restartHerdrSessions"
+    static let autoContinueKey = "antigravity.autoContinueOnQuotaInterrupt"
     @Bindable var model: AntigravityAppModel
 
     var body: some View {
         let policySetting = model.setting(Self.policyKey)
         let policy = model.antigravitySettings.liveProcessPolicy
         let allowsHerdr = policy.allowsHerdrRestartControl
+        let allowsAutoContinue = allowsHerdr && model.antigravitySettings.restartHerdrSessions
 
         Card {
             HStack(alignment: .center, spacing: Theme.gap) {
@@ -273,6 +276,28 @@ struct AntigravityRunningSessionsCard: View {
                 .disabled(!allowsHerdr)
             }
             .opacity(allowsHerdr ? 1 : 0.6)
+
+            HStack(alignment: .center, spacing: Theme.gap) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-continue interrupted sessions on quota limit")
+                        .font(Theme.font(12, .medium))
+                        .foregroundStyle(allowsAutoContinue ? Theme.primary : Theme.muted)
+                    Text(allowsAutoContinue
+                         ? "Send one continuation prompt to working panes and revive in-flight subagents after a 429 switch"
+                         : "Requires Smart switch and Resume Herdr sessions")
+                        .font(Theme.font(10))
+                        .foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { model.antigravitySettings.autoContinueOnQuotaInterrupt },
+                    set: { v in Task { await model.setConfig(key: Self.autoContinueKey, value: v ? "true" : "false") } }
+                ))
+                .systemSwitch()
+                .disabled(!allowsAutoContinue)
+            }
+            .opacity(allowsAutoContinue ? 1 : 0.6)
 
             Text("\(Self.policyKey) · \(policy.rawValue)")
                 .font(Theme.mono(10)).foregroundStyle(Theme.muted)

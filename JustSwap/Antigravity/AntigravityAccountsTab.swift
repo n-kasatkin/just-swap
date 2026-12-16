@@ -169,16 +169,24 @@ struct AntigravitySessionsCard: View {
         if state.pendingSwitch != nil || actionMessage != nil {
             Card {
                 if let pending = state.pendingSwitch {
-                    HStack(spacing: Theme.gap) {
-                        Text("Switching to \(shortLabel(for: pending)) after current turn")
-                            .font(Theme.font(11, .medium))
-                            .foregroundStyle(Theme.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        ChipButton(title: "Cancel", icon: "xmark") {
-                            Task { await model.cancelPendingSwitch() }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: Theme.gap) {
+                            Text("Switching to \(shortLabel(for: pending)) after current turn")
+                                .font(Theme.font(11, .medium))
+                                .foregroundStyle(Theme.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            ChipButton(title: "Cancel", icon: "xmark") {
+                                Task { await model.cancelPendingSwitch() }
+                            }
+                            .fixedSize()
                         }
-                        .fixedSize()
+                        if let delay = state.delayReason, !delay.isEmpty {
+                            Text(delay)
+                                .font(Theme.font(10))
+                                .foregroundStyle(Theme.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 

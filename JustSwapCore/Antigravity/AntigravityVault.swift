@@ -394,6 +394,109 @@ public actor AntigravityVault {
         return (try? await keychain.exists(service: AntigravityLiveSlot.backupService, account: backupAcct)) ?? false
     }
 
+    /// Decodes a `go-keyring-base64:` or plain JSON backup string into raw UTF-8 JSON bytes
+    /// after validating the credential payload structure.
+    public static func decodeBackupJSON(from raw: String) throws -> Data {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AntigravityError.invalidCredential("Empty Keychain backup value")
+        }
+        let jsonData: Data
+        if trimmed.hasPrefix(AntigravityCredentialPayload.goKeyringPrefix) {
+            let b64 = String(trimmed.dropFirst(AntigravityCredentialPayload.goKeyringPrefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !b64.isEmpty, let decoded = Data(base64Encoded: b64) else {
+                throw AntigravityError.invalidCredential("Malformed base64 payload after \(AntigravityCredentialPayload.goKeyringPrefix)")
+            }
+            jsonData = decoded
+        } else if trimmed.hasPrefix("{") {
+            jsonData = Data(trimmed.utf8)
+        } else {
+            throw AntigravityError.invalidCredential("Unsupported credential encoding")
+        }
+        _ = try AntigravityCredentialPayload.decode(raw: trimmed)
+        return jsonData
+    }
+
+    /// Reads the raw `just-swap-antigravity` backup for `slot` under the vault lock
+    /// without ever touching the live `gemini` Keychain item.
+    public func readSlotBackupRaw(slot: Int) async throws -> (raw: String, email: String, fingerprint: String?) {
+        try await withFileLock {
+            let state = try loadStateUnlocked()
+            guard let acct = state.accounts.first(where: { $0.number == slot }) else {
+                throw AntigravityError.accountNotFound(slot)
+            }
+            let backupKey = AntigravityLiveSlot.backupAccount(slot: acct.number, email: acct.email)
+            guard let raw = try await keychain.read(service: AntigravityLiveSlot.backupService, account: backupKey) else {
+                throw AntigravityError.missingBackupCredential(slot: slot)
+            }
+            let fingerprint = (try? AntigravityCredentialPayload.decode(raw: raw))?.refreshTokenFingerprint
+                ?? acct.lastFingerprint
+            return (raw: raw, email: acct.email, fingerprint: fingerprint)
+        }
+    }
+
+    /// Persists a refreshed credential JSON from an isolated probe into `just-swap-antigravity`
+    /// without touching the live `gemini` Keychain item. Preserves `.prev`, verifies email match,
+    /// updates `lastFingerprint` and `loginExpiresAt` in `accounts.json` if changed, and avoids
+    /// clobbering concurrent switches or re-logins.
+    public func updateSlotBackupIfFresher(
+        slot: Int,
+        email: String,
+        updatedPayloadJSON: Data,
+        originalRaw: String
+    ) async throws {
+        guard let jsonText = String(data: updatedPayloadJSON, encoding: .utf8) else {
+            throw AntigravityError.invalidCredential("Updated credential JSON is not valid UTF-8")
+        }
+        let updatedPayload = try AntigravityCredentialPayload.decode(raw: jsonText)
+        let canonicalEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard updatedPayload.canonicalEmail == canonicalEmail else {
+            throw AntigravityError.accountMismatch(expected: email, actual: updatedPayload.email)
+        }
+
+        let encoded = AntigravityCredentialPayload.goKeyringPrefix + updatedPayloadJSON.base64EncodedString()
+
+        try await withFileLock {
+            var state = try loadStateUnlocked()
+            guard let idx = state.accounts.firstIndex(where: {
+                $0.number == slot && $0.email.lowercased() == canonicalEmail
+            }) else {
+                return
+            }
+
+            let storedEmail = state.accounts[idx].email
+            let backupKey = AntigravityLiveSlot.backupAccount(slot: slot, email: storedEmail)
+            guard let currentRaw = try await keychain.read(service: AntigravityLiveSlot.backupService, account: backupKey) else {
+                return
+            }
+            guard encoded != currentRaw else { return }
+
+            if currentRaw != originalRaw {
+                guard let currentPayload = try? AntigravityCredentialPayload.decode(raw: currentRaw),
+                      currentPayload.canonicalEmail == canonicalEmail,
+                      currentPayload.refreshTokenFingerprint == updatedPayload.refreshTokenFingerprint,
+                      let updatedExpiry = updatedPayload.expiryDate,
+                      let currentExpiry = currentPayload.expiryDate,
+                      updatedExpiry > currentExpiry else {
+                    return
+                }
+            }
+
+            let prevKey = AntigravityLiveSlot.previousBackupAccount(slot: slot, email: storedEmail)
+            try? await keychain.write(service: AntigravityLiveSlot.backupService, account: prevKey, value: currentRaw)
+            try await keychain.write(service: AntigravityLiveSlot.backupService, account: backupKey, value: encoded)
+
+            let newFingerprint = updatedPayload.refreshTokenFingerprint
+            let newExpiry = updatedPayload.expiryDate
+            if state.accounts[idx].lastFingerprint != newFingerprint || state.accounts[idx].loginExpiresAt != newExpiry {
+                state.accounts[idx].lastFingerprint = newFingerprint
+                state.accounts[idx].loginExpiresAt = newExpiry
+                try saveStateUnlocked(state)
+            }
+        }
+    }
+
     // MARK: - Account Enrollment & Capture
 
     /// Reads the live Antigravity Keychain item, extracts `id_token_email`,

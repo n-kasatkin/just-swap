@@ -58,6 +58,9 @@ public actor AntigravitySwitchCoordinator {
     public nonisolated let cli: any AntigravityCLIProtocol
     public nonisolated let herdrRestarter: any AntigravityHerdrRestarting
     private let usageStore: AntigravityUsageStore?
+    private let inFlightSubagentsProvider: @Sendable (String) -> [AntigravityInFlightSubagent]
+    private let exitGraceAttempts: Int
+    private let exitGraceInterval: Duration
     private let now: @Sendable () -> Date
 
     private var pendingReselect: (@Sendable () async throws -> Int?)?
@@ -76,6 +79,10 @@ public actor AntigravitySwitchCoordinator {
         cli: any AntigravityCLIProtocol = AntigravityCLI(),
         herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter(),
         usageStore: AntigravityUsageStore? = nil,
+        subagentTracker: AntigravitySubagentTracker = AntigravitySubagentTracker(),
+        inFlightSubagents: (@Sendable (String) -> [AntigravityInFlightSubagent])? = nil,
+        exitGraceAttempts: Int = 10,
+        exitGraceInterval: Duration = .milliseconds(200),
         now: @escaping @Sendable () -> Date = { Date() },
         onStateChange: (@Sendable (AntigravitySwitchCoordinatorState) async -> Void)? = nil
     ) {
@@ -83,6 +90,15 @@ public actor AntigravitySwitchCoordinator {
         self.cli = cli
         self.herdrRestarter = herdrRestarter
         self.usageStore = usageStore
+        if let inFlightSubagents {
+            self.inFlightSubagentsProvider = inFlightSubagents
+        } else {
+            self.inFlightSubagentsProvider = { convID in
+                subagentTracker.inFlightSubagents(parentConversationID: convID, now: now())
+            }
+        }
+        self.exitGraceAttempts = max(1, exitGraceAttempts)
+        self.exitGraceInterval = exitGraceInterval
         self.now = now
         self.onStateChange = onStateChange
     }
@@ -140,6 +156,7 @@ public actor AntigravitySwitchCoordinator {
     public func requestSwitch(
         toSlot targetSlot: Int,
         source: AntigravitySwitchSource,
+        emergencyQuotaInterrupt: Bool = false,
         reselect: (@Sendable () async throws -> Int?)? = nil
     ) async -> AntigravitySwitchOutcome {
         if isEvaluatingPending && source.isAutomatic { return .noChange(reason: "commit-in-progress") }
@@ -176,7 +193,8 @@ public actor AntigravitySwitchCoordinator {
             reason: "Preparing switch to slot \(target.number)",
             queuedAt: pendingSwitch?.targetSlot == target.number && pendingSwitch?.source == source
                 ? (pendingSwitch?.queuedAt ?? now())
-                : now()
+                : now(),
+            emergencyQuotaInterrupt: emergencyQuotaInterrupt
         )
         pendingReselect = reselect
         pendingSwitch = candidate
@@ -234,13 +252,25 @@ public actor AntigravitySwitchCoordinator {
         let live = Dictionary(uniqueKeysWithValues: inspection.panes.map { ($0.paneID, $0) })
         var checked = launch
         checked.restartedPanes = []
-        for pane in requested where launch.restartedPanes.contains(where: { $0.paneID == pane.paneID }) {
-            if let observed = live[pane.paneID]?.conversationID, observed != pane.conversationID {
-                let reason = "Herdr pane \(pane.paneID) opened another conversation. Close it before recovery."
-                checked.failedPanes.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
+        var remainingRequested = requested
+
+        for launchedPane in launch.restartedPanes {
+            let reqIndex = remainingRequested.firstIndex(where: { $0.paneID == launchedPane.paneID })
+                ?? remainingRequested.firstIndex(where: {
+                    guard let conv = launchedPane.conversationID, !conv.isEmpty else { return false }
+                    return $0.conversationID == conv
+                })
+            guard let idx = reqIndex else { continue }
+            let reqPane = remainingRequested.remove(at: idx)
+            var resolvedPane = reqPane
+            resolvedPane.paneID = launchedPane.paneID
+
+            if let observed = live[resolvedPane.paneID]?.conversationID, observed != reqPane.conversationID {
+                let reason = "Herdr pane \(resolvedPane.paneID) opened another conversation. Close it before recovery."
+                checked.failedPanes.append(AntigravityHerdrPaneFailure(pane: resolvedPane, reason: reason))
                 checked.warnings.append(reason)
             } else {
-                checked.restartedPanes.append(pane)
+                checked.restartedPanes.append(resolvedPane)
             }
         }
         return (checked, live)
@@ -328,24 +358,30 @@ public actor AntigravitySwitchCoordinator {
             : await herdrRestarter.resumeAgyPanes([paneToResume])
         let (result, postByID) = await checkConversations(launch, requested: [paneToResume])
 
-        if result.restartedPanes.contains(where: { $0.paneID == paneID }) {
+        if let resumedPane = result.restartedPanes.first(where: {
+            $0.paneID == paneID || ($0.conversationID != nil && $0.conversationID == paneToResume.conversationID)
+        }) {
+            let activePaneID = resumedPane.paneID
             failedResumeByPaneID.removeValue(forKey: paneID)
-            let sessionID = "herdr:\(paneID)"
-            if let activeAccount, postByID[paneID]?.conversationID == paneToResume.conversationID,
-               paneMatchesTargetAccount(postByID[paneID], targetEmail: activeAccount.email, accounts: vaultState.accounts) {
+            failedResumeByPaneID.removeValue(forKey: activePaneID)
+            let sessionID = "herdr:\(activePaneID)"
+            if let activeAccount, postByID[activePaneID]?.conversationID == paneToResume.conversationID,
+               paneMatchesTargetAccount(postByID[activePaneID], targetEmail: activeAccount.email, accounts: vaultState.accounts) {
                 verifiedBySessionID[sessionID] = VerifiedBinding(slot: activeAccount.number, email: activeAccount.email)
                 await vault.appendLog(
                     level: "INFO",
-                    message: "User-initiated resume verified Herdr pane \(paneID) on slot \(activeAccount.number)"
+                    message: "User-initiated resume verified Herdr pane \(activePaneID) on slot \(activeAccount.number)"
                 )
             } else {
                 verifiedBySessionID.removeValue(forKey: sessionID)
                 await vault.appendLog(
                     level: "WARNING",
-                    message: "User-initiated resume relaunched Herdr pane \(paneID), but conversation or account identity is unverified"
+                    message: "User-initiated resume relaunched Herdr pane \(activePaneID), but conversation or account identity is unverified"
                 )
             }
-        } else if let failure = result.failedPanes.first(where: { $0.pane.paneID == paneID }) {
+        } else if let failure = result.failedPanes.first(where: {
+            $0.pane.paneID == paneID || ($0.pane.conversationID != nil && $0.pane.conversationID == paneToResume.conversationID)
+        }) {
             failedResumeByPaneID[paneID] = RetainedFailure(
                 pane: paneToResume,
                 targetSlot: activeAccount?.number ?? retained?.targetSlot ?? 0,
@@ -398,6 +434,21 @@ public actor AntigravitySwitchCoordinator {
                 delayReason: nil
             ))
             return .failed("Pending target slot \(pending.targetSlot) is no longer available")
+        }
+
+        if pending.source.isAutomatic && target.number == vaultState.activeAccountNumber {
+            if pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source {
+                pendingSwitch = nil
+            }
+            await publish(buildState(
+                vaultState: vaultState,
+                settings: settings,
+                runningPIDs: cli.runningAgyPIDs(),
+                herdr: await herdrRestarter.inspectAgyPanes(),
+                switchingPaneIDs: [],
+                delayReason: nil
+            ))
+            return .noChange(reason: "already-active")
         }
 
         let runningPIDs = cli.runningAgyPIDs()
@@ -533,22 +584,24 @@ public actor AntigravitySwitchCoordinator {
                 return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
             }
 
-            // Check that every pane is verified idle (never interrupt busy turns or pending input).
-            let busyPanes = herdr.panes.filter { !$0.isVerifiedIdle }
-            if !busyPanes.isEmpty {
-                let ids = busyPanes.map(\.paneID).joined(separator: ", ")
-                let reason = "Waiting for busy session(s) to finish turn (\(ids))"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+            // For non-emergency switches, every pane must be verified idle (never interrupt busy turns).
+            if !pending.emergencyQuotaInterrupt {
+                let busyPanes = herdr.panes.filter { !$0.isVerifiedIdle }
+                if !busyPanes.isEmpty {
+                    let ids = busyPanes.map(\.paneID).joined(separator: ", ")
+                    let reason = "Waiting for busy session(s) to finish turn (\(ids))"
+                    pending.reason = reason
+                    pendingSwitch = pending
+                    await publish(buildState(
+                        vaultState: vaultState,
+                        settings: settings,
+                        runningPIDs: runningPIDs,
+                        herdr: herdr,
+                        switchingPaneIDs: [],
+                        delayReason: reason
+                    ))
+                    return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+                }
             }
 
             // Every pane must carry an exact conversation ID (missing ID blocks restart).
@@ -569,7 +622,29 @@ public actor AntigravitySwitchCoordinator {
                 return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
             }
 
-            // All panes are verified idle with exact conversation IDs: safe to switch and resume!
+            // For non-emergency switches, also wait while any pane has active in-flight subagents.
+            if !pending.emergencyQuotaInterrupt {
+                let panesWithSubagents = herdr.panes.filter { pane in
+                    guard let convID = pane.conversationID else { return false }
+                    return !inFlightSubagentsProvider(convID).isEmpty
+                }
+                if !panesWithSubagents.isEmpty {
+                    let reason = "Waiting for active subagents to finish"
+                    pending.reason = reason
+                    pendingSwitch = pending
+                    await publish(buildState(
+                        vaultState: vaultState,
+                        settings: settings,
+                        runningPIDs: runningPIDs,
+                        herdr: herdr,
+                        switchingPaneIDs: [],
+                        delayReason: reason
+                    ))
+                    return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
+                }
+            }
+
+            // All panes are ready to switch and resume!
             return await commitSwitch(
                 target: target,
                 pending: pending,
@@ -611,6 +686,26 @@ public actor AntigravitySwitchCoordinator {
             return .failed(message)
         }
 
+        struct InterruptedPaneSnapshot: Sendable {
+            var wasWorking: Bool
+            var inFlightSubagents: [AntigravityInFlightSubagent]
+        }
+        var interruptedByPaneID: [String: InterruptedPaneSnapshot] = [:]
+        var interruptedByConversationID: [String: InterruptedPaneSnapshot] = [:]
+        if pending.emergencyQuotaInterrupt {
+            for pane in herdrPanesToResume {
+                let subagents = pane.conversationID.map(inFlightSubagentsProvider) ?? []
+                let snapshot = InterruptedPaneSnapshot(
+                    wasWorking: !pane.isVerifiedIdle,
+                    inFlightSubagents: subagents
+                )
+                interruptedByPaneID[pane.paneID] = snapshot
+                if let convID = pane.conversationID, !convID.isEmpty {
+                    interruptedByConversationID[convID] = snapshot
+                }
+            }
+        }
+
         let switchingIDs = Set(herdrPanesToResume.map(\.paneID))
         if !switchingIDs.isEmpty {
             await publish(buildState(
@@ -622,10 +717,26 @@ public actor AntigravitySwitchCoordinator {
                 delayReason: nil
             ))
             guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
-            let result = await herdrRestarter.stopAgyPanes(herdrPanesToResume)
+            let result = await herdrRestarter.stopAgyPanes(
+                herdrPanesToResume,
+                allowInterruptWorking: pending.emergencyQuotaInterrupt
+            )
             stopped = result.restartedPanes
             guard stopped.count == herdrPanesToResume.count else {
                 return await abort(result.warnings.first ?? "Could not stop every Herdr session")
+            }
+
+            // Allow a brief grace period for exiting agy processes to disappear from `ps`.
+            if !cli.runningAgyPIDs().isEmpty {
+                for _ in 0..<exitGraceAttempts {
+                    if Task.isCancelled { break }
+                    if exitGraceInterval > .zero {
+                        try? await Task.sleep(for: exitGraceInterval)
+                    }
+                    if Task.isCancelled || cli.runningAgyPIDs().isEmpty {
+                        break
+                    }
+                }
             }
         }
 
@@ -678,6 +789,11 @@ public actor AntigravitySwitchCoordinator {
             restartedCount = restart.restartedCount
             for pane in restart.restartedPanes {
                 failedResumeByPaneID.removeValue(forKey: pane.paneID)
+                if let convID = pane.conversationID {
+                    for (oldID, retained) in failedResumeByPaneID where retained.pane.conversationID == convID {
+                        failedResumeByPaneID.removeValue(forKey: oldID)
+                    }
+                }
                 let sessionID = "herdr:\(pane.paneID)"
                 if postByID[pane.paneID]?.conversationID == pane.conversationID,
                    paneMatchesTargetAccount(postByID[pane.paneID], targetEmail: target.email, accounts: vaultState.accounts) {
@@ -707,6 +823,43 @@ public actor AntigravitySwitchCoordinator {
                 verifiedBySessionID.removeValue(forKey: "herdr:\(failure.pane.paneID)")
                 combinedWarnings.append(failure.reason)
                 await vault.appendLog(level: "WARNING", message: failure.reason)
+            }
+
+            // Strictly single-shot auto-continue only for panes that were working or had
+            // in-flight subagents when interrupted by an emergency quota switch.
+            if pending.emergencyQuotaInterrupt && settings.autoContinueOnQuotaInterrupt {
+                for pane in restart.restartedPanes {
+                    let snapshot = interruptedByPaneID[pane.paneID]
+                        ?? pane.conversationID.flatMap { interruptedByConversationID[$0] }
+                    guard let snapshot,
+                          snapshot.wasWorking || !snapshot.inFlightSubagents.isEmpty else {
+                        continue
+                    }
+                    let ready = await herdrRestarter.waitForAgentReady(paneID: pane.paneID, timeoutMs: 15_000)
+                    guard ready else {
+                        let msg = "Resumed Herdr pane \(pane.paneID), but timed out waiting for readiness to auto-continue"
+                        combinedWarnings.append(msg)
+                        await vault.appendLog(level: "WARNING", message: msg)
+                        continue
+                    }
+                    let prompt = AntigravitySubagentTracker.buildContinuationPrompt(
+                        inFlightSubagents: snapshot.inFlightSubagents
+                    )
+                    do {
+                        try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prompt)
+                        let subagentNote = snapshot.inFlightSubagents.isEmpty
+                            ? ""
+                            : " with \(snapshot.inFlightSubagents.count) interrupted subagent(s)"
+                        await vault.appendLog(
+                            level: "INFO",
+                            message: "Sent auto-continue prompt to Herdr pane \(pane.paneID)\(subagentNote)"
+                        )
+                    } catch {
+                        let msg = "Resumed Herdr pane \(pane.paneID), but failed to send auto-continue prompt: \(error.localizedDescription)"
+                        combinedWarnings.append(msg)
+                        await vault.appendLog(level: "WARNING", message: msg)
+                    }
+                }
             }
         }
 

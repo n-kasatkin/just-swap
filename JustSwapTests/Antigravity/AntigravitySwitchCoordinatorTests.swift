@@ -5,10 +5,19 @@ import Testing
 private final class StubCoordinatorCLI: AntigravityCLIProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var pids: [Int32] = []
+    private var clearPIDsAfterCalls: Int?
 
     func setPIDs(_ newPIDs: [Int32]) {
         lock.lock()
         pids = newPIDs
+        clearPIDsAfterCalls = nil
+        lock.unlock()
+    }
+
+    func setPIDs(_ newPIDs: [Int32], clearAfterPolls polls: Int) {
+        lock.lock()
+        pids = newPIDs
+        clearPIDsAfterCalls = polls
         lock.unlock()
     }
 
@@ -25,7 +34,16 @@ private final class StubCoordinatorCLI: AntigravityCLIProtocol, @unchecked Senda
     func runningAgyPIDs() -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
-        return pids
+        let current = pids
+        if let remaining = clearPIDsAfterCalls {
+            if remaining <= 1 {
+                pids = []
+                clearPIDsAfterCalls = nil
+            } else {
+                clearPIDsAfterCalls = remaining - 1
+            }
+        }
+        return current
     }
 }
 
@@ -43,6 +61,10 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
     private var postResumeShortName: String?
     private var failNextResume = false
     private var resumeCalls: [[String]] = []
+    private var stopCalls: [(paneIDs: [String], allowInterruptWorking: Bool)] = []
+    private var launchedPanes: [[AntigravityHerdrPane]] = []
+    private var waitCalls: [(paneID: String, timeoutMs: Int)] = []
+    private var submittedPrompts: [(paneID: String, text: String)] = []
     private var pauseNextResume = false
     private var resumeStarted = false
     private var resumeStartedWaiter: CheckedContinuation<Void, Never>?
@@ -106,6 +128,22 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
         resumeCalls
     }
 
+    func recordedStopCalls() -> [(paneIDs: [String], allowInterruptWorking: Bool)] {
+        stopCalls
+    }
+
+    func recordedLaunchedPanes() -> [[AntigravityHerdrPane]] {
+        launchedPanes
+    }
+
+    func recordedWaitCalls() -> [(paneID: String, timeoutMs: Int)] {
+        waitCalls
+    }
+
+    func recordedSubmittedPrompts() -> [(paneID: String, text: String)] {
+        submittedPrompts
+    }
+
     func inspectAgyPanes() async -> AntigravityHerdrInspection {
         if pauseNextInspect {
             pauseNextInspect = false
@@ -120,13 +158,34 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
     }
 
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        await stopAgyPanes(panes, allowInterruptWorking: false)
+    }
+
+    func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult {
+        stopCalls.append((panes.map(\.paneID), allowInterruptWorking))
         inspection.panes.removeAll()
         onStop()
         return AntigravityHerdrRestartResult(restartedPanes: panes)
     }
 
     func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
-        await resumeAgyPanes(panes)
+        launchedPanes.append(panes)
+        let normalized = panes.map { pane -> AntigravityHerdrPane in
+            var copy = pane
+            copy.status = "idle"
+            copy.hasPendingInput = false
+            return copy
+        }
+        return await resumeAgyPanes(normalized)
+    }
+
+    func waitForAgentReady(paneID: String, timeoutMs: Int) async -> Bool {
+        waitCalls.append((paneID, timeoutMs))
+        return true
+    }
+
+    func submitPrompt(paneID: String, text: String) async throws {
+        submittedPrompts.append((paneID, text))
     }
 
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
@@ -189,13 +248,24 @@ private struct CoordinatorHarness {
     let vault: AntigravityVault
     let coordinator: AntigravitySwitchCoordinator
 
-    init(accounts: [String] = ["a@ex.com", "b@ex.com", "c@ex.com"], settings: AntigravitySettings = .defaults) async throws {
+    init(
+        accounts: [String] = ["a@ex.com", "b@ex.com", "c@ex.com"],
+        settings: AntigravitySettings = .defaults,
+        inFlightSubagents: (@Sendable (String) -> [AntigravityInFlightSubagent])? = nil,
+        onStop: (@Sendable (StubCoordinatorCLI) -> Void)? = nil
+    ) async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("agy-coord-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let keychain = InMemoryAntigravityKeychain()
         let cli = StubCoordinatorCLI()
-        let herdr = MockHerdrRestarter { cli.setPIDs([]) }
+        let herdr = MockHerdrRestarter {
+            if let onStop {
+                onStop(cli)
+            } else {
+                cli.setPIDs([])
+            }
+        }
         let fixedNow = AntigravityISO8601.parse("2026-12-15T12:00:00Z")!
         let vault = AntigravityVault(directory: dir, keychain: keychain, homeDirectory: dir, now: { fixedNow })
 
@@ -221,6 +291,9 @@ private struct CoordinatorHarness {
             vault: vault,
             cli: cli,
             herdrRestarter: herdr,
+            inFlightSubagents: inFlightSubagents,
+            exitGraceAttempts: 5,
+            exitGraceInterval: .milliseconds(1),
             now: { fixedNow }
         )
     }
@@ -558,5 +631,136 @@ struct AntigravitySwitchCoordinatorTests {
         }
         #expect(await h.herdr.recordedResumePaneIDs() == [["w1:p1"], ["w1:p1"]])
         #expect(h.vault.readSwitchHistory().count == 2)
+    }
+
+    @Test("Proactive switch defers when an idle pane has active in-flight subagents without stopping it")
+    func proactiveSwitchDefersWhileSubagentsInFlight() async throws {
+        final class SubagentBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [AntigravityInFlightSubagent] = []
+            func set(_ next: [AntigravityInFlightSubagent]) {
+                lock.lock(); items = next; lock.unlock()
+            }
+            func get() -> [AntigravityInFlightSubagent] {
+                lock.lock(); defer { lock.unlock() }; return items
+            }
+        }
+
+        let box = SubagentBox()
+        box.set([
+            AntigravityInFlightSubagent(
+                conversationID: "sub-1",
+                role: "Researcher",
+                transcriptPath: "/tmp/sub-1/transcript.jsonl"
+            )
+        ])
+
+        let h = try await CoordinatorHarness(inFlightSubagents: { convID in
+            convID == "conv-parent" ? box.get() : []
+        })
+        defer { h.cleanup() }
+
+        h.cli.setPIDs([6006])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-parent", pid: 6006, status: "idle")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        let deferred = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "proactive"))
+        if case .deferred(let reason, _, _) = deferred {
+            #expect(reason == "Waiting for active subagents to finish")
+        } else {
+            Issue.record("Expected proactive switch to defer while subagents are active, got \(deferred)")
+        }
+        #expect(await h.herdr.recordedStopCalls().isEmpty)
+        #expect((try await h.vault.loadState()).activeAccountNumber == 1)
+
+        // Once subagents finish, reconcile proceeds cleanly with no auto-continue prompt.
+        box.set([])
+        let committed = await h.coordinator.reconcileAndProcessPending()
+        if case .switched(let res) = committed {
+            #expect(res.switchResult.toSlot == 2)
+            #expect(res.restartedCount == 1)
+        } else {
+            Issue.record("Expected switch after subagents finished, got \(String(describing: committed))")
+        }
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+    }
+
+    @Test("Emergency quota interrupt stops working pane, grace-waits PID exit, preserves flags, and auto-continues once")
+    func emergencyQuotaInterruptStopsWorkingPaneGraceWaitsAndAutoContinuesOnce() async throws {
+        let subagent = AntigravityInFlightSubagent(
+            conversationID: "sub-revive-42",
+            role: "Codebase Researcher",
+            transcriptPath: "/tmp/sub-revive-42/transcript.jsonl",
+            workspacePaths: ["/tmp/work"]
+        )
+        let h = try await CoordinatorHarness(
+            inFlightSubagents: { convID in convID == "conv-work" ? [subagent] : [] },
+            onStop: { cli in
+                // Simulate agy PID taking 2 grace polls to exit after stopAgyPanes returns.
+                cli.setPIDs([7007], clearAfterPolls: 2)
+            }
+        )
+        defer { h.cleanup() }
+
+        let extraFlags = ["--model", "gemini-3-pro", "--add-dir", "/tmp/work"]
+        h.cli.setPIDs([7007])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(
+                paneID: "w1:p2",
+                conversationID: "conv-work",
+                pid: 7007,
+                status: "working",
+                executionMode: "auto",
+                extraArgs: extraFlags
+            )
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        let outcome = await h.coordinator.requestSwitch(
+            toSlot: 2,
+            source: .automatic(trigger: "quota-exhausted"),
+            emergencyQuotaInterrupt: true
+        )
+        if case .switched(let res) = outcome {
+            #expect(res.switchResult.toSlot == 2)
+            #expect(res.restartedCount == 1)
+            #expect(res.fullyVerified == true)
+        } else {
+            Issue.record("Expected emergency quota switch to succeed, got \(outcome)")
+        }
+
+        let stops = await h.herdr.recordedStopCalls()
+        #expect(stops.count == 1)
+        #expect(stops[0].allowInterruptWorking == true)
+
+        let launched = await h.herdr.recordedLaunchedPanes()
+        #expect(launched.first?.first?.extraArgs == extraFlags)
+
+        let waits = await h.herdr.recordedWaitCalls()
+        #expect(waits.count == 1)
+        #expect(waits[0].paneID == "w1:p2")
+        #expect(waits[0].timeoutMs == 15_000)
+
+        let prompts = await h.herdr.recordedSubmittedPrompts()
+        #expect(prompts.count == 1)
+        #expect(prompts[0].paneID == "w1:p2")
+        #expect(prompts[0].text.contains("sub-revive-42"))
+        #expect(prompts[0].text.contains("/tmp/sub-revive-42/transcript.jsonl"))
+
+        // A normal proactive idle switch must never send an auto-continue prompt.
+        await h.herdr.setPostResumeEmail("c@ex.com")
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p2", conversationID: "conv-idle", pid: 7008, status: "idle")
+        ]))
+        h.cli.setPIDs([7008])
+        let normalOutcome = await h.coordinator.requestSwitch(toSlot: 3, source: .automatic(trigger: "proactive"))
+        if case .switched(let res) = normalOutcome {
+            #expect(res.switchResult.toSlot == 3)
+        } else {
+            Issue.record("Expected normal idle switch to succeed, got \(normalOutcome)")
+        }
+        #expect((await h.herdr.recordedSubmittedPrompts()).count == 1)
     }
 }

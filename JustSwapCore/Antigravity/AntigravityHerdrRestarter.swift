@@ -126,6 +126,8 @@ public struct AntigravityHerdrRestartResult: Sendable, Equatable {
 public protocol AntigravityHerdrRestarting: Sendable {
     func inspectAgyPanes() async -> AntigravityHerdrInspection
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
+    func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
+    func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
 }
 
 // MARK: - Live Herdr Restarter
@@ -229,11 +231,21 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     /// Resumes only verified-idle panes that carry an exact conversation ID.
     /// Busy panes or panes without a conversation ID are never interrupted or guessed.
     public func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
-        guard let herdr = binaryResolver() else {
-            return AntigravityHerdrRestartResult()
-        }
-        guard !panes.isEmpty else {
-            return AntigravityHerdrRestartResult()
+        let stopped = await stopAgyPanes(panes)
+        let launched = await launchAgyPanes(stopped.restartedPanes)
+        return AntigravityHerdrRestartResult(
+            restartedPanes: launched.restartedPanes,
+            failedPanes: stopped.failedPanes + launched.failedPanes,
+            blockedPanes: stopped.blockedPanes + launched.blockedPanes,
+            warnings: stopped.warnings + launched.warnings
+        )
+    }
+
+    /// The successful panes are stopped and carry their last observed execution mode.
+    public func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        guard !panes.isEmpty else { return AntigravityHerdrRestartResult() }
+        guard let herdr = binaryResolver(), let live = await listAgyPanes(using: herdr) else {
+            return Self.unavailable(panes)
         }
 
         var eligible: [AntigravityHerdrPane] = []
@@ -247,21 +259,27 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
             var candidate = pane
-            if let snapshot = await readPaneSnapshot(paneID: candidate.paneID, using: herdr) {
-                if snapshot.approvalPending {
-                    candidate.hasPendingInput = true
-                    let reason = candidate.blockReason
-                        ?? "Herdr pane \(candidate.paneID) has pending input, tool execution, or approval"
-                    blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
-                    warnings.append(reason)
-                    continue
-                }
-                if snapshot.modeFound {
-                    candidate.executionMode = snapshot.mode
-                }
-                if let shortName = snapshot.accountShortName {
-                    candidate.accountShortName = shortName
-                }
+            guard live.contains(where: {
+                $0.paneID == pane.paneID && $0.conversationID == pane.conversationID && $0.isVerifiedIdle
+            }), let snapshot = await readPaneSnapshot(paneID: candidate.paneID, using: herdr) else {
+                let reason = "Cannot verify idle conversation in Herdr pane \(pane.paneID)"
+                blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
+                warnings.append(reason)
+                continue
+            }
+            if snapshot.approvalPending {
+                candidate.hasPendingInput = true
+                let reason = candidate.blockReason
+                    ?? "Herdr pane \(candidate.paneID) has pending input, tool execution, or approval"
+                blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
+                warnings.append(reason)
+                continue
+            }
+            if snapshot.modeFound {
+                candidate.executionMode = snapshot.mode
+            }
+            if let shortName = snapshot.accountShortName {
+                candidate.accountShortName = shortName
             }
             eligible.append(candidate)
         }
@@ -294,7 +312,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             for pane in eligible where !remainingIDs.contains(pane.paneID) {
                 confirmedExitedIDs.insert(pane.paneID)
             }
-            let stillRunning = eligible.filter { remainingIDs.contains($0.paneID) }
+            let stillRunning = eligible.filter { pane in
+                remaining.contains {
+                    $0.paneID == pane.paneID && $0.conversationID == pane.conversationID && $0.isVerifiedIdle
+                }
+            }
             if !stillRunning.isEmpty {
                 for pane in stillRunning {
                     _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+d"], commandTimeout)
@@ -325,25 +347,45 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             }
         }
 
-        // Relaunch agy with exact conversation ID ONLY in panes confirmed exited.
+        var failed: [AntigravityHerdrPaneFailure] = []
+        for pane in eligible where !confirmedExitedIDs.contains(pane.paneID) {
+            let msg = "agy did not exit cleanly in Herdr pane \(pane.paneID); skipped relaunch to avoid corrupting session"
+            failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
+            warnings.append(msg)
+        }
+        return AntigravityHerdrRestartResult(
+            restartedPanes: eligible.filter { confirmedExitedIDs.contains($0.paneID) },
+            failedPanes: failed, blockedPanes: blocked, warnings: warnings
+        )
+    }
+
+    private static func unavailable(_ panes: [AntigravityHerdrPane]) -> AntigravityHerdrRestartResult {
+        let reason = "Cannot inspect Herdr sessions"
+        return AntigravityHerdrRestartResult(
+            failedPanes: panes.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
+            warnings: [reason]
+        )
+    }
+
+    public func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        guard !panes.isEmpty else { return AntigravityHerdrRestartResult() }
+        guard let herdr = binaryResolver() else { return Self.unavailable(panes) }
         var restarted: [AntigravityHerdrPane] = []
         var failed: [AntigravityHerdrPaneFailure] = []
-
-        for pane in eligible {
-            guard confirmedExitedIDs.contains(pane.paneID) else {
-                let msg = "agy did not exit cleanly in Herdr pane \(pane.paneID); skipped relaunch to avoid corrupting session"
-                failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
-                warnings.append(msg)
-                continue
-            }
-            guard let cmd = Self.resumeCommand(conversationID: pane.conversationID, executionMode: pane.executionMode) else {
+        var blocked: [AntigravityHerdrPaneFailure] = []
+        var warnings: [String] = []
+        for pane in panes {
+            guard let args = Self.resumeArguments(conversationID: pane.conversationID, executionMode: pane.executionMode) else {
                 let reason = "Herdr pane \(pane.paneID) is missing an exact conversation ID"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 continue
             }
             do {
-                let res = try await commandRunner(herdr, ["pane", "run", pane.paneID, cmd], commandTimeout)
+                // Herdr checks that the shell is in the foreground and waits for agent readiness.
+                let name = "agy-" + UUID().uuidString.prefix(8).lowercased()
+                let start = ["agent", "start", name, "--kind", "agy", "--pane", pane.paneID, "--"]
+                let res = try await commandRunner(herdr, start + args, max(commandTimeout, 35))
                 if res.status == 0 {
                     restarted.append(pane)
                 } else {
@@ -382,7 +424,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
               result.status == 0 else {
             return nil
         }
-        return Self.parseAgyPanes(from: result.stdout)
+        return Self.decodeAgyPanes(from: result.stdout)
     }
 
     private func readPaneSnapshot(
@@ -610,10 +652,14 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     }
 
     public static func parseAgyPanes(from data: Data) -> [AntigravityHerdrPane] {
+        decodeAgyPanes(from: data) ?? []
+    }
+
+    private static func decodeAgyPanes(from data: Data) -> [AntigravityHerdrPane]? {
         guard !data.isEmpty,
               let envelope = try? JSONDecoder().decode(AgentListEnvelope.self, from: data),
               let agents = envelope.result?.agents else {
-            return []
+            return nil
         }
         var seen: Set<String> = []
         var panes: [AntigravityHerdrPane] = []
@@ -654,38 +700,20 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return panes
     }
 
-    /// Builds an exact-ID resume command. Returns `nil` when `conversationID` is missing or empty
-    /// so we never guess the latest conversation or launch a bare `agy` session.
-    public static func resumeCommand(conversationID: String?) -> String? {
-        resumeCommand(conversationID: conversationID, executionMode: nil)
-    }
-
-    public static func resumeCommand(conversationID: String?, executionMode: String?) -> String? {
+    static func resumeArguments(conversationID: String?, executionMode: String? = nil) -> [String]? {
         guard let raw = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        var cmd = "agy --conversation=\(shellQuoteIfNeeded(raw))"
+        var args = ["--conversation=\(raw)"]
         switch executionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "auto":
-            cmd += " --mode auto"
-        case "accept-edits":
-            cmd += " --mode accept-edits"
-        case "plan":
-            cmd += " --mode plan"
+        case let mode? where ["auto", "accept-edits", "plan"].contains(mode):
+            args += ["--mode", mode]
         case "bypass":
-            cmd += " --dangerously-skip-permissions"
+            args.append("--dangerously-skip-permissions")
         default:
             break
         }
-        return cmd
-    }
-
-    private static func shellQuoteIfNeeded(_ value: String) -> String {
-        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._:@/-"))
-        if value.unicodeScalars.allSatisfy({ safe.contains($0) }) {
-            return value
-        }
-        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return args
     }
 
     private static func makeEnvironment(from environment: [String: String], homeDirectory: URL) -> [String: String] {

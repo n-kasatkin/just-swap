@@ -33,7 +33,10 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
         lock.unlock()
     }
 
+    var probeUsage: AntigravityUsage?
+
     func usageJSON() async throws -> AntigravityUsage {
+        if let probeUsage { return probeUsage }
         throw AntigravityError.cliFailed(status: 1, message: "unexpected live probe in unit test")
     }
 
@@ -92,16 +95,6 @@ private func makeUsage(
     )
 }
 
-private struct NoOpHerdrRestarter: AntigravityHerdrRestarting {
-    func inspectAgyPanes() async -> AntigravityHerdrInspection {
-        AntigravityHerdrInspection(available: false, panes: [])
-    }
-
-    func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
-        AntigravityHerdrRestartResult()
-    }
-}
-
 private struct TestHarness {
     let dir: URL
     let clock: MutableClock
@@ -110,6 +103,7 @@ private struct TestHarness {
     let vault: AntigravityVault
     let store: AntigravityUsageStore
     let usageService: AntigravityUsageService
+    let herdr: MockHerdrRestarter
     let engine: AntigravityAutoSwitchEngine
 
     init(accounts: [String], settings: AntigravitySettings = .defaults) async throws {
@@ -137,11 +131,13 @@ private struct TestHarness {
         }
         try await vault.saveSettings(settings)
 
+        let herdr = MockHerdrRestarter { cli.setRunningPIDs([]) }
+        self.herdr = herdr
         let engine = AntigravityAutoSwitchEngine(
             vault: vault,
             usageService: usageService,
             cli: cli,
-            herdrRestarter: NoOpHerdrRestarter(),
+            herdrRestarter: herdr,
             now: { clock.now() }
         )
 
@@ -174,6 +170,29 @@ private struct TestHarness {
 
 @Suite("Antigravity autoswitch engine")
 struct AntigravityAutoSwitchTests {
+    @Test("An idle conversation survives stale quota refresh and stays on the original slot if no room remains",
+          arguments: [20.0, 100.0])
+    func stalePeerHandoff(peerUsage: Double) async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        func usage(_ used: Double) -> AntigravityUsage {
+            makeUsage(gemini5hUsed: used, geminiWeeklyUsed: 0, geminiWeeklyReset: nil, now: h.clock.now())
+        }
+        await h.seedUsage(email: "b@ex.com", usage: usage(5))
+        h.clock.advance(by: 3700)
+        await h.seedUsage(email: "a@ex.com", usage: usage(100))
+        h.cli.probeUsage = usage(peerUsage)
+        h.cli.setRunningPIDs([42])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-1", pid: 42, status: "idle")
+        ]))
+        await h.engine.runTickOnce()
+        let expected = peerUsage == 100 ? 1 : 2
+        #expect(try await h.vault.loadState().activeAccountNumber == expected)
+        #expect(await h.herdr.inspectAgyPanes().panes.first?.conversationID == "conv-1")
+        #expect(await h.store.entry(for: "b@ex.com").lastGoodFetchedAt == h.clock.now())
+    }
+
     @Test func bestStrategySwitchesAtLineAndRespectsHysteresis() async throws {
         var settings = AntigravitySettings.defaults
         settings.strategy = "best"

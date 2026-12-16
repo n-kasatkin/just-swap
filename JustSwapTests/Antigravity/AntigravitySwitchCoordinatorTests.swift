@@ -29,8 +29,16 @@ private final class StubCoordinatorCLI: AntigravityCLIProtocol, @unchecked Senda
     }
 }
 
-private actor MockHerdrRestarter: AntigravityHerdrRestarting {
+actor MockHerdrRestarter: AntigravityHerdrRestarting {
+    let onStop: @Sendable () -> Void
+    init(onStop: @escaping @Sendable () -> Void) { self.onStop = onStop }
     private var inspection = AntigravityHerdrInspection(available: true, panes: [])
+    private var postResumeConversation: String?
+
+    func setPostResumeConversation(_ id: String) {
+        postResumeConversation = id
+    }
+
     private var postResumeEmail: String?
     private var postResumeShortName: String?
     private var failNextResume = false
@@ -111,6 +119,16 @@ private actor MockHerdrRestarter: AntigravityHerdrRestarting {
         return inspection
     }
 
+    func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        inspection.panes.removeAll()
+        onStop()
+        return AntigravityHerdrRestartResult(restartedPanes: panes)
+    }
+
+    func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
+        await resumeAgyPanes(panes)
+    }
+
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
         let shouldFail = failNextResume
         let verifiedEmail = postResumeEmail
@@ -145,15 +163,14 @@ private actor MockHerdrRestarter: AntigravityHerdrRestarting {
                 continue
             }
             var updated = pane
+            updated.conversationID = postResumeConversation ?? pane.conversationID
             updated.accountEmail = verifiedEmail
             updated.accountShortName = verifiedShortName
             restarted.append(updated)
         }
 
-        if !restarted.isEmpty {
-            let updatedByID = Dictionary(uniqueKeysWithValues: restarted.map { ($0.paneID, $0) })
-            inspection.panes = inspection.panes.map { updatedByID[$0.paneID] ?? $0 }
-        }
+        inspection.panes.removeAll { existing in restarted.contains { $0.paneID == existing.paneID } }
+        inspection.panes.append(contentsOf: restarted)
 
         return AntigravityHerdrRestartResult(
             restartedPanes: restarted,
@@ -178,7 +195,7 @@ private struct CoordinatorHarness {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let keychain = InMemoryAntigravityKeychain()
         let cli = StubCoordinatorCLI()
-        let herdr = MockHerdrRestarter()
+        let herdr = MockHerdrRestarter { cli.setPIDs([]) }
         let fixedNow = AntigravityISO8601.parse("2026-12-15T12:00:00Z")!
         let vault = AntigravityVault(directory: dir, keychain: keychain, homeDirectory: dir, now: { fixedNow })
 
@@ -215,6 +232,21 @@ private struct CoordinatorHarness {
 
 @Suite("Antigravity switch coordinator & policy migration")
 struct AntigravitySwitchCoordinatorTests {
+    @Test func unexpectedConversationPreservesRecoveryID() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "original", status: "idle")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.herdr.setPostResumeConversation("unexpected")
+        _ = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "proactive"))
+        let session = try #require(await h.coordinator.currentState().sessions.first)
+        #expect(session.state == .actionRequired)
+        #expect(session.conversationID == "original")
+        #expect(!session.canResume)
+    }
+
     @Test("Decodes legacy defer, warn, missing, and unknown policies while preserving explicit Herdr off")
     func policyMigrationAndSettingsPersistence() async throws {
         let dec = AntigravityISO8601.makeDecoder()

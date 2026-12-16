@@ -400,7 +400,7 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        func evaluate(_ account: AntigravityAccount) -> EvaluatedSlot {
+        @Sendable func evaluate(_ account: AntigravityAccount) -> EvaluatedSlot {
             let t = account.threshold ?? globalThreshold
             let u = account.usage
             return EvaluatedSlot(
@@ -463,15 +463,16 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        // Eligible candidates: enabled, not active, not quarantined, has stored credential, not awaiting verification, readable usage.
-        let candidates = evaluatedAll.filter { item in
+        // Eligible for probing. Selection also requires a usable quota reading.
+        @Sendable func eligible(_ item: EvaluatedSlot) -> Bool {
             item.account.number != active.number
                 && item.account.isEnabled
                 && item.account.quarantine == nil
                 && item.account.hasStoredCredential
                 && item.account.health(for: pool).verificationURL == nil
-                && item.binding != nil
         }
+        let peers = evaluatedAll.filter(eligible)
+        let candidates = peers.filter { $0.binding != nil && $0.account.usageError == nil }
 
         // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
         if let leftSlot = state.lastLeftSlot,
@@ -533,8 +534,9 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         // Helper: filter no-return bar for non-emergency moves.
-        func applyNoReturnBar(_ poolList: [EvaluatedSlot]) -> [EvaluatedSlot] {
-            guard !isEmergency, let barred = state.lastLeftSlot else { return poolList }
+        let lastLeftSlot = state.lastLeftSlot
+        @Sendable func applyNoReturnBar(_ poolList: [EvaluatedSlot]) -> [EvaluatedSlot] {
+            guard !isEmergency, let barred = lastLeftSlot else { return poolList }
             return poolList.filter { $0.account.number != barred }
         }
 
@@ -552,112 +554,15 @@ public actor AntigravityAutoSwitchEngine {
             trigger = strategy
         }
 
-        let chosen: EvaluatedSlot?
-        let noSwitchReason: String?
+        @Sendable func choose(_ candidates: [EvaluatedSlot]) -> (EvaluatedSlot?, String?) {
+            let chosen: EvaluatedSlot?
+            let noSwitchReason: String?
 
-        switch strategy {
-        case "priority-consume-first":
-            let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
-            let sorted = underLine.sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-                let lr = lhs.weeklyReset ?? .distantFuture
-                let rr = rhs.weeklyReset ?? .distantFuture
-                if lr != rr { return lr < rr }
-                let lh = lhs.binding?.lineHeadroom ?? -1
-                let rh = rhs.binding?.lineHeadroom ?? -1
-                if lh != rh { return lh > rh }
-                return lhs.account.number < rhs.account.number
-            }
-
-            if isEmergency || activeOverLine {
-                // Strictly lands only on under-line accounts even at limit / unhealthy!
-                chosen = sorted.first
-                noSwitchReason = chosen == nil ? "no-under-line-candidate" : nil
-            } else {
-                // Before line: leave only for a higher tier, or same tier with sooner weekly reset.
-                let activePriority = evaluatedActive.priority
-                let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
-                let better = sorted.first { cand in
-                    if cand.priority > activePriority { return true }
-                    if cand.priority == activePriority, let candReset = cand.weeklyReset, candReset < activeReset {
-                        return true
-                    }
-                    return false
-                }
-                chosen = better
-                noSwitchReason = chosen == nil ? "priority-hold" : nil
-            }
-
-        case "consume-first":
-            let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
-            let sortedUnderLine = underLine.sorted { lhs, rhs in
-                let lr = lhs.weeklyReset ?? .distantFuture
-                let rr = rhs.weeklyReset ?? .distantFuture
-                if lr != rr { return lr < rr }
-                let lh = lhs.binding?.lineHeadroom ?? -1
-                let rh = rhs.binding?.lineHeadroom ?? -1
-                if lh != rh { return lh > rh }
-                return lhs.account.number < rhs.account.number
-            }
-
-            if !isEmergency && !activeOverLine {
-                let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
-                let earlier = sortedUnderLine.first { cand in
-                    if let candReset = cand.weeklyReset {
-                        return candReset < activeReset
-                    }
-                    return false
-                }
-                chosen = earlier
-                noSwitchReason = chosen == nil ? "consume-first-hold" : nil
-            } else if let bestUnder = sortedUnderLine.first {
-                chosen = bestUnder
-                noSwitchReason = nil
-            } else if isEmergency {
-                // At limit or unhealthy: any non-exhausted candidate qualifies.
-                let withRoom = candidates
-                    .filter { ($0.rawHeadroom ?? 0) > 0 }
-                    .sorted { lhs, rhs in
-                        let lr = lhs.weeklyReset ?? .distantFuture
-                        let rr = rhs.weeklyReset ?? .distantFuture
-                        if lr != rr { return lr < rr }
-                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
-                    }
-                chosen = withRoom.first
-                noSwitchReason = chosen == nil ? "all-exhausted" : nil
-            } else {
-                // All-above-threshold raw-headroom regime.
-                let activeRaw = evaluatedActive.rawHeadroom ?? 0
-                let betterRaw = applyNoReturnBar(candidates)
-                    .filter { cand in
-                        guard let raw = cand.rawHeadroom, raw > 0 else { return false }
-                        return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
-                    }
-                    .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
-                chosen = betterRaw.first
-                noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
-            }
-
-        case "weekly-first":
-            if isEmergency {
-                let withRoom = candidates
-                    .filter { ($0.rawHeadroom ?? 0) > 0 }
-                    .sorted { lhs, rhs in
-                        let lh = lhs.binding?.lineHeadroom ?? -1
-                        let rh = rhs.binding?.lineHeadroom ?? -1
-                        if lh != rh { return lh > rh }
-                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
-                    }
-                chosen = withRoom.first
-                noSwitchReason = chosen == nil ? "all-exhausted" : nil
-            } else {
-                let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
+            switch strategy {
+            case "priority-consume-first":
                 let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
-                let hysteresisQualifiers = underLine.filter { cand in
-                    guard let h = cand.binding?.lineHeadroom else { return false }
-                    return h >= activeLineH + settings.hysteresisPct
-                }
-                if let bestWeekly = hysteresisQualifiers.sorted(by: { lhs, rhs in
+                let sorted = underLine.sorted { lhs, rhs in
+                    if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
                     let lr = lhs.weeklyReset ?? .distantFuture
                     let rr = rhs.weeklyReset ?? .distantFuture
                     if lr != rr { return lr < rr }
@@ -665,10 +570,65 @@ public actor AntigravityAutoSwitchEngine {
                     let rh = rhs.binding?.lineHeadroom ?? -1
                     if lh != rh { return lh > rh }
                     return lhs.account.number < rhs.account.number
-                }).first {
-                    chosen = bestWeekly
+                }
+
+                if isEmergency || activeOverLine {
+                    // Strictly lands only on under-line accounts even at limit / unhealthy!
+                    chosen = sorted.first
+                    noSwitchReason = chosen == nil ? "no-under-line-candidate" : nil
+                } else {
+                    // Before line: leave only for a higher tier, or same tier with sooner weekly reset.
+                    let activePriority = evaluatedActive.priority
+                    let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
+                    let better = sorted.first { cand in
+                        if cand.priority > activePriority { return true }
+                        if cand.priority == activePriority, let candReset = cand.weeklyReset, candReset < activeReset {
+                            return true
+                        }
+                        return false
+                    }
+                    chosen = better
+                    noSwitchReason = chosen == nil ? "priority-hold" : nil
+                }
+
+            case "consume-first":
+                let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+                let sortedUnderLine = underLine.sorted { lhs, rhs in
+                    let lr = lhs.weeklyReset ?? .distantFuture
+                    let rr = rhs.weeklyReset ?? .distantFuture
+                    if lr != rr { return lr < rr }
+                    let lh = lhs.binding?.lineHeadroom ?? -1
+                    let rh = rhs.binding?.lineHeadroom ?? -1
+                    if lh != rh { return lh > rh }
+                    return lhs.account.number < rhs.account.number
+                }
+
+                if !isEmergency && !activeOverLine {
+                    let activeReset = evaluatedActive.weeklyReset ?? .distantFuture
+                    let earlier = sortedUnderLine.first { cand in
+                        if let candReset = cand.weeklyReset {
+                            return candReset < activeReset
+                        }
+                        return false
+                    }
+                    chosen = earlier
+                    noSwitchReason = chosen == nil ? "consume-first-hold" : nil
+                } else if let bestUnder = sortedUnderLine.first {
+                    chosen = bestUnder
                     noSwitchReason = nil
-                } else if underLine.isEmpty {
+                } else if isEmergency {
+                    // At limit or unhealthy: any non-exhausted candidate qualifies.
+                    let withRoom = candidates
+                        .filter { ($0.rawHeadroom ?? 0) > 0 }
+                        .sorted { lhs, rhs in
+                            let lr = lhs.weeklyReset ?? .distantFuture
+                            let rr = rhs.weeklyReset ?? .distantFuture
+                            if lr != rr { return lr < rr }
+                            return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                        }
+                    chosen = withRoom.first
+                    noSwitchReason = chosen == nil ? "all-exhausted" : nil
+                } else {
                     // All-above-threshold raw-headroom regime.
                     let activeRaw = evaluatedActive.rawHeadroom ?? 0
                     let betterRaw = applyNoReturnBar(candidates)
@@ -679,60 +639,116 @@ public actor AntigravityAutoSwitchEngine {
                         .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
                     chosen = betterRaw.first
                     noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
-                } else {
-                    chosen = nil
-                    noSwitchReason = "hysteresis"
                 }
-            }
 
-        default: // "best"
-            if isEmergency {
-                let withRoom = candidates
-                    .filter { ($0.rawHeadroom ?? 0) > 0 }
-                    .sorted { lhs, rhs in
+            case "weekly-first":
+                if isEmergency {
+                    let withRoom = candidates
+                        .filter { ($0.rawHeadroom ?? 0) > 0 }
+                        .sorted { lhs, rhs in
+                            let lh = lhs.binding?.lineHeadroom ?? -1
+                            let rh = rhs.binding?.lineHeadroom ?? -1
+                            if lh != rh { return lh > rh }
+                            return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                        }
+                    chosen = withRoom.first
+                    noSwitchReason = chosen == nil ? "all-exhausted" : nil
+                } else {
+                    let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
+                    let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+                    let hysteresisQualifiers = underLine.filter { cand in
+                        guard let h = cand.binding?.lineHeadroom else { return false }
+                        return h >= activeLineH + settings.hysteresisPct
+                    }
+                    if let bestWeekly = hysteresisQualifiers.sorted(by: { lhs, rhs in
+                        let lr = lhs.weeklyReset ?? .distantFuture
+                        let rr = rhs.weeklyReset ?? .distantFuture
+                        if lr != rr { return lr < rr }
                         let lh = lhs.binding?.lineHeadroom ?? -1
                         let rh = rhs.binding?.lineHeadroom ?? -1
                         if lh != rh { return lh > rh }
-                        return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
+                        return lhs.account.number < rhs.account.number
+                    }).first {
+                        chosen = bestWeekly
+                        noSwitchReason = nil
+                    } else if underLine.isEmpty {
+                        // All-above-threshold raw-headroom regime.
+                        let activeRaw = evaluatedActive.rawHeadroom ?? 0
+                        let betterRaw = applyNoReturnBar(candidates)
+                            .filter { cand in
+                                guard let raw = cand.rawHeadroom, raw > 0 else { return false }
+                                return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+                            }
+                            .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
+                        chosen = betterRaw.first
+                        noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+                    } else {
+                        chosen = nil
+                        noSwitchReason = "hysteresis"
                     }
-                chosen = withRoom.first
-                noSwitchReason = chosen == nil ? "all-exhausted" : nil
-            } else {
-                let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
-                let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
-                let hysteresisQualifiers = underLine.filter { cand in
-                    guard let h = cand.binding?.lineHeadroom else { return false }
-                    return h >= activeLineH + settings.hysteresisPct
                 }
-                if let bestRoom = hysteresisQualifiers.sorted(by: { lhs, rhs in
-                    let lh = lhs.binding?.lineHeadroom ?? -1
-                    let rh = rhs.binding?.lineHeadroom ?? -1
-                    if lh != rh { return lh > rh }
-                    return lhs.account.number < rhs.account.number
-                }).first {
-                    chosen = bestRoom
-                    noSwitchReason = nil
-                } else if underLine.isEmpty {
-                    let activeRaw = evaluatedActive.rawHeadroom ?? 0
-                    let betterRaw = applyNoReturnBar(candidates)
-                        .filter { cand in
-                            guard let raw = cand.rawHeadroom, raw > 0 else { return false }
-                            return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+
+            default: // "best"
+                if isEmergency {
+                    let withRoom = candidates
+                        .filter { ($0.rawHeadroom ?? 0) > 0 }
+                        .sorted { lhs, rhs in
+                            let lh = lhs.binding?.lineHeadroom ?? -1
+                            let rh = rhs.binding?.lineHeadroom ?? -1
+                            if lh != rh { return lh > rh }
+                            return (lhs.rawHeadroom ?? 0) > (rhs.rawHeadroom ?? 0)
                         }
-                        .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
-                    chosen = betterRaw.first
-                    noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+                    chosen = withRoom.first
+                    noSwitchReason = chosen == nil ? "all-exhausted" : nil
                 } else {
-                    chosen = nil
-                    noSwitchReason = "hysteresis"
+                    let activeLineH = evaluatedActive.binding?.lineHeadroom ?? 0
+                    let underLine = applyNoReturnBar(candidates.filter(\.isUnderAllLines))
+                    let hysteresisQualifiers = underLine.filter { cand in
+                        guard let h = cand.binding?.lineHeadroom else { return false }
+                        return h >= activeLineH + settings.hysteresisPct
+                    }
+                    if let bestRoom = hysteresisQualifiers.sorted(by: { lhs, rhs in
+                        let lh = lhs.binding?.lineHeadroom ?? -1
+                        let rh = rhs.binding?.lineHeadroom ?? -1
+                        if lh != rh { return lh > rh }
+                        return lhs.account.number < rhs.account.number
+                    }).first {
+                        chosen = bestRoom
+                        noSwitchReason = nil
+                    } else if underLine.isEmpty {
+                        let activeRaw = evaluatedActive.rawHeadroom ?? 0
+                        let betterRaw = applyNoReturnBar(candidates)
+                            .filter { cand in
+                                guard let raw = cand.rawHeadroom, raw > 0 else { return false }
+                                return AntigravitySwitchMath.allAboveMarginMet(candidateRawHeadroom: raw, activeRawHeadroom: activeRaw)
+                            }
+                            .sorted { ($0.rawHeadroom ?? 0) > ($1.rawHeadroom ?? 0) }
+                        chosen = betterRaw.first
+                        noSwitchReason = chosen == nil ? "all-above-margin-not-met" : nil
+                    } else {
+                        chosen = nil
+                        noSwitchReason = "hysteresis"
+                    }
                 }
             }
+
+            return (chosen, noSwitchReason)
         }
 
-        guard let target = chosen else {
+        let (chosen, noSwitchReason) = choose(candidates)
+        // A stale peer can trigger preparation, but never authorize a Keychain switch.
+        let prepare = !skipRefresh && settings.liveProcessPolicy == .smartSwitch
+            && settings.restartHerdrSessions && !roster.runningAgyPIDs.isEmpty
+            && (isEmergency || activeOverLine)
+        let stale = peers.first {
+            ($0.binding == nil || $0.account.usageError != nil) && ($0.account.usageRetryAt ?? .distantPast) <= tickNow
+                && tickNow.timeIntervalSince($0.account.lastAttemptAt ?? .distantPast) >= 300
+        }
+        guard let target = chosen ?? (prepare ? stale : nil) else {
             pendingLeftContext = nil
             await coordinator.cancelPendingAutomaticSwitch(reason: noSwitchReason ?? "no-candidate")
-            let allExhausted = (activeExhausted || activeQuarantined || activeUnhealthyFailover)
+            let allExhausted = activeExhausted
+                && candidates.count == evaluatedAll.count - 1
                 && candidates.allSatisfy { ($0.rawHeadroom ?? 0) <= 0 }
             if allExhausted {
                 let earliest = evaluatedAll
@@ -742,7 +758,7 @@ public actor AntigravityAutoSwitchEngine {
             } else {
                 emitted.append(await publish(.noSwitch(
                     timestamp: tickNow,
-                    reason: noSwitchReason ?? "no-candidate",
+                    reason: noSwitchReason == "all-exhausted" ? "no-eligible-account" : (noSwitchReason ?? "no-candidate"),
                     detail: "No qualifying target slot for strategy '\(strategy)'"
                 )))
             }
@@ -750,9 +766,38 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
+        let reselect: (@Sendable () async throws -> Int?)?
+        if prepare {
+            reselect = { [usageService, vault] in
+                guard try await vault.loadSettings() == settings else { return nil }
+                let before = try await usageService.listAccounts()
+                guard before.activeAccount?.email == active.email else { return nil }
+                if !activeQuarantined {
+                    _ = try? await usageService.refreshSlot(active.number, force: false)
+                    guard let current = try await usageService.listAccounts().activeAccount,
+                          current.email == active.email,
+                          evaluate(current).binding?.over == true || (activeUnhealthyFailover && current.usage == nil)
+                    else { return nil }
+                }
+                for peer in before.accounts.map(evaluate).filter(eligible) {
+                    try Task.checkCancellation()
+                    if let retry = peer.account.usageRetryAt, retry > tickNow { continue }
+                    _ = try? await usageService.refreshSlot(peer.account.number, force: false)
+                }
+                let fresh = try await usageService.listAccounts()
+                guard fresh.activeAccount?.email == active.email else { return nil }
+                let available = fresh.accounts.map(evaluate).filter {
+                    eligible($0) && $0.binding != nil && $0.account.usageError == nil
+                }
+                return choose(available).0?.account.number
+            }
+        } else {
+            reselect = nil
+        }
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
-            source: .automatic(trigger: trigger)
+            source: .automatic(trigger: trigger),
+            reselect: reselect
         )
         switch outcome {
         case .switched(let coordinated):

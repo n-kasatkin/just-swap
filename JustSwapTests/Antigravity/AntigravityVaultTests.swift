@@ -76,6 +76,63 @@ struct AntigravityVaultTests {
         #expect(history.first?.toSlot == 1)
     }
 
+    private func makeSwitchVault(in dir: URL) async throws -> AntigravityVault {
+        let vault = AntigravityVault(directory: dir, keychain: InMemoryAntigravityKeychain(), homeDirectory: dir)
+        for email in ["target@example.com", "source@example.com"] {
+            let credential = makeCredential(email: email, refresh: "ref-\(email)")
+            try await vault.keychain.write(
+                service: vault.liveKeychainService, account: vault.liveKeychainAccount, value: credential.encodedForKeychain()
+            )
+            try await vault.addCurrent()
+        }
+        return vault
+    }
+
+    @Test func interruptedSwitchCompletesAfterKeychainCommit() async throws {
+        let dir = try makeTempDir("agy-switch-commit")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = try await makeSwitchVault(in: dir)
+        let initial = try await vault.loadState()
+        let rotated = makeCredential(email: "source@example.com", refresh: "rotated")
+        try await vault.keychain.write(
+            service: vault.liveKeychainService, account: vault.liveKeychainAccount, value: rotated.encodedForKeychain()
+        )
+        try await vault.switchTo(slot: 1, recordHistory: false, expectedEmail: "target@example.com")
+        // Simulate process death before the new accounts.json became visible.
+        try AntigravityAtomicIO.writeJSON(initial, to: vault.accountsURL)
+
+        let committed = try await vault.reconcileInterruptedSwitch(
+            fromSlot: 2, fromEmail: "source@example.com", toSlot: 1, toEmail: "target@example.com"
+        )
+        #expect(committed)
+        let state = try await vault.loadState()
+        #expect(state.activeAccountNumber == 1)
+        #expect(state.accounts.first { $0.number == 2 }?.lastFingerprint == rotated.refreshTokenFingerprint)
+        let live = try await vault.liveCredentialPayload()
+        #expect(live?.email == "target@example.com")
+    }
+
+    @Test func interruptedSwitchRejectsUnrelatedSignInWithSameEmail() async throws {
+        let dir = try makeTempDir("agy-switch-drift")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = try await makeSwitchVault(in: dir)
+        let initial = try await vault.loadState()
+        let other = makeCredential(email: "target@example.com", refresh: "external-login")
+        try await vault.keychain.write(
+            service: vault.liveKeychainService, account: vault.liveKeychainAccount, value: other.encodedForKeychain()
+        )
+
+        await #expect(throws: AntigravityError.self) {
+            _ = try await vault.reconcileInterruptedSwitch(
+                fromSlot: 2, fromEmail: "source@example.com", toSlot: 1, toEmail: "target@example.com"
+            )
+        }
+        let state = try await vault.loadState()
+        #expect(state == initial)
+        let live = try await vault.liveCredentialPayload()
+        #expect(live?.refreshTokenFingerprint == other.refreshTokenFingerprint)
+    }
+
     @Test func switchRollsBackOnLiveKeychainWriteFailure() async throws {
         let dir = try makeTempDir("agy-vault-rollback")
         defer { try? FileManager.default.removeItem(at: dir) }

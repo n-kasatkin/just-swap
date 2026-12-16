@@ -1,8 +1,9 @@
+import Darwin
 import Foundation
 
 // MARK: - Types & Protocol
 
-public struct AntigravityHerdrPane: Sendable, Equatable {
+public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var paneID: String
     public var conversationID: String?
     public var cwd: String?
@@ -137,6 +138,11 @@ public protocol AntigravityHerdrRestarting: Sendable {
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult
+    func stopAgyPanes(
+        _ panes: [AntigravityHerdrPane],
+        allowInterruptWorking: Bool,
+        shouldEscalate: @escaping @Sendable () async -> Bool
+    ) async -> AntigravityHerdrRestartResult
     func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func waitForAgentReady(paneID: String, timeoutMs: Int) async -> Bool
     func submitPrompt(paneID: String, text: String) async throws
@@ -148,6 +154,14 @@ public extension AntigravityHerdrRestarting {
         allowInterruptWorking: Bool
     ) async -> AntigravityHerdrRestartResult {
         await stopAgyPanes(panes)
+    }
+
+    func stopAgyPanes(
+        _ panes: [AntigravityHerdrPane],
+        allowInterruptWorking: Bool,
+        shouldEscalate: @escaping @Sendable () async -> Bool
+    ) async -> AntigravityHerdrRestartResult {
+        await stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking)
     }
 
     func waitForAgentReady(paneID: String, timeoutMs: Int) async -> Bool {
@@ -174,6 +188,27 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     private let exitPollAttempts: Int
     private let exitPollInterval: Duration
     private let commandTimeout: TimeInterval
+
+    enum ProcessIdentity: Sendable, Equatable {
+        case running(path: String, seconds: UInt64, microseconds: UInt64)
+        case exited
+        case unknown
+    }
+
+    var processIdentity: @Sendable (Int32) -> ProcessIdentity = { pid in
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            return Darwin.kill(pid, 0) == -1 && errno == ESRCH ? .exited : .unknown
+        }
+        let capacity = UInt32(MAXPATHLEN) * 4
+        var path = [UInt8](repeating: 0, count: Int(capacity))
+        guard info.pbi_pid == UInt32(pid), info.pbi_start_tvsec > 0,
+              proc_pidpath(pid, &path, capacity) > 0,
+              let executable = String(bytes: path.prefix { $0 != 0 }, encoding: .utf8) else { return .unknown }
+        return .running(path: executable, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+    }
+    var sendSignal: @Sendable (Int32, Int32) -> Bool = { Darwin.kill($0, $1) == 0 }
 
     public init(
         binaryURL: URL? = nil,
@@ -290,10 +325,21 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         await stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking, requireAll: true)
     }
 
+    public func stopAgyPanes(
+        _ panes: [AntigravityHerdrPane],
+        allowInterruptWorking: Bool,
+        shouldEscalate: @escaping @Sendable () async -> Bool
+    ) async -> AntigravityHerdrRestartResult {
+        await stopAgyPanes(
+            panes, allowInterruptWorking: allowInterruptWorking, requireAll: true, shouldEscalate: shouldEscalate
+        )
+    }
+
     private func stopAgyPanes(
         _ panes: [AntigravityHerdrPane],
         allowInterruptWorking: Bool,
-        requireAll: Bool
+        requireAll: Bool,
+        shouldEscalate: (@Sendable () async -> Bool)? = nil
     ) async -> AntigravityHerdrRestartResult {
         guard !panes.isEmpty else { return AntigravityHerdrRestartResult() }
         guard let herdr = binaryResolver(), let live = await listAgyPanes(using: herdr) else {
@@ -305,6 +351,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         var eligible: [AntigravityHerdrPane] = []
+        var identities: [String: ProcessIdentity] = [:]
         var blocked: [AntigravityHerdrPaneFailure] = []
         var warnings: [String] = []
 
@@ -327,7 +374,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 $0.paneID == pane.paneID
                     && $0.conversationID == pane.conversationID
                     && (pane.pid == nil || $0.pid == nil || pane.pid == $0.pid)
-                    && (allowInterruptWorking || $0.isVerifiedIdle)
+                    && Self.canEscalate($0, allowInterruptWorking: allowInterruptWorking)
             }) else {
                 let reason = allowInterruptWorking
                     ? "Cannot verify active conversation in Herdr pane \(pane.paneID)"
@@ -342,8 +389,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if candidate.workspaceID == nil { candidate.workspaceID = livePane.workspaceID }
             if candidate.tabLabel == nil { candidate.tabLabel = livePane.tabLabel }
 
-            let snapshot = await readPaneSnapshot(paneID: candidate.paneID, using: herdr)
-            if !allowInterruptWorking && snapshot == nil {
+            let snapshot = await readPaneSnapshot(
+                paneID: candidate.paneID, using: herdr, requireText: shouldEscalate != nil
+            )
+            if snapshot == nil && (shouldEscalate != nil || !allowInterruptWorking) {
                 let reason = "Cannot verify idle conversation in Herdr pane \(pane.paneID)"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
@@ -372,6 +421,14 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
             candidate.pid = process.pid
+            if shouldEscalate != nil, process.pid > 1, process.pid != getpid(),
+               snapshot?.approvalPending == false, !candidate.hasPendingInput,
+               Self.canEscalate(livePane, allowInterruptWorking: allowInterruptWorking) {
+                let identity = processIdentity(process.pid)
+                if case let .running(path, _, _) = identity, Self.isAgyBinaryName(path) {
+                    identities[candidate.paneID] = identity
+                }
+            }
             if !process.flags.isEmpty {
                 candidate.extraArgs = process.flags
             }
@@ -406,17 +463,32 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
         await sleepHandler(exitDelay)
 
-        // Slow exits can leave input queued for the shell. Only observe from here on.
-        let targetIDs = Set(eligible.map(\.paneID))
-        var confirmedExitedIDs: Set<String> = []
-        let maxAttempts = max(1, exitPollAttempts)
-        for attempt in 0..<maxAttempts {
-            if let current = await listAgyPanes(using: herdr, resolveParents: false) {
-                confirmedExitedIDs = targetIDs.subtracting(current.map(\.paneID))
-                if confirmedExitedIDs == targetIDs { break }
-            }
-            if attempt + 1 < maxAttempts {
-                await sleepHandler(exitPollInterval)
+        // Never queue more keystrokes for a shell that may already be back at its prompt.
+        var confirmedExitedIDs = await waitForExits(eligible, identities: identities, using: herdr, attempts: exitPollAttempts)
+        if let shouldEscalate {
+            var targets = eligible.filter { identities[$0.paneID] != nil }
+            for (signal, attempts) in [(SIGTERM, 15), (SIGKILL, 5)] {
+                var signaled: [AntigravityHerdrPane] = []
+                for pane in targets where !confirmedExitedIDs.contains(pane.paneID) {
+                    guard !Task.isCancelled, let pid = pane.pid, pid > 1, pid != getpid(),
+                          let identity = identities[pane.paneID],
+                          let current = await listAgyPanes(using: herdr) else { continue }
+                    guard let livePane = current.first(where: { $0.paneID == pane.paneID }) else {
+                        if processIdentity(pid) == .exited { confirmedExitedIDs.insert(pane.paneID) }
+                        continue
+                    }
+                    guard livePane.conversationID == pane.conversationID,
+                          livePane.pid == nil || livePane.pid == pid,
+                          Self.canEscalate(livePane, allowInterruptWorking: allowInterruptWorking),
+                          await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: true)?.approvalPending == false,
+                          await readPaneProcess(pane, using: herdr)?.pid == pid,
+                          await shouldEscalate(), !Task.isCancelled,
+                          processIdentity(pid) == identity, sendSignal(pid, signal) else { continue }
+                    signaled.append(pane)
+                }
+                guard !signaled.isEmpty else { break }
+                targets = signaled
+                confirmedExitedIDs = await waitForExits(eligible, identities: identities, using: herdr, attempts: attempts)
             }
         }
 
@@ -430,6 +502,29 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             restartedPanes: eligible.filter { confirmedExitedIDs.contains($0.paneID) },
             failedPanes: failed, blockedPanes: blocked, warnings: warnings
         )
+    }
+
+    private static func canEscalate(_ pane: AntigravityHerdrPane, allowInterruptWorking: Bool) -> Bool {
+        guard !pane.hasPendingInput else { return false }
+        return pane.isVerifiedIdle || (allowInterruptWorking && ["working", "running"].contains(pane.status?.lowercased() ?? ""))
+    }
+
+    private func waitForExits(
+        _ panes: [AntigravityHerdrPane], identities: [String: ProcessIdentity], using herdr: URL, attempts: Int
+    ) async -> Set<String> {
+        var exited: Set<String> = []
+        for attempt in 0..<max(1, attempts) {
+            if attempt > 0 { await sleepHandler(exitPollInterval) }
+            guard let current = await listAgyPanes(using: herdr, resolveParents: false) else { continue }
+            let active = Set(current.map(\.paneID))
+            exited.removeAll()
+            for pane in panes where !active.contains(pane.paneID) {
+                if identities[pane.paneID] != nil, let pid = pane.pid, processIdentity(pid) != .exited { continue }
+                exited.insert(pane.paneID)
+            }
+            if exited.count == panes.count || Task.isCancelled { break }
+        }
+        return exited
     }
 
     private static func unavailable(_ panes: [AntigravityHerdrPane]) -> AntigravityHerdrRestartResult {
@@ -447,7 +542,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         var failed: [AntigravityHerdrPaneFailure] = []
         var blocked: [AntigravityHerdrPaneFailure] = []
         var warnings: [String] = []
-        for pane in panes {
+        for var pane in panes {
             guard let args = Self.resumeArguments(
                 conversationID: pane.conversationID,
                 executionMode: pane.executionMode,
@@ -467,17 +562,17 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     restarted.append(pane)
                 } else if Self.isPaneNotFoundError(res),
                           let newPaneID = await recreatePane(for: pane, using: herdr) {
+                    let oldPaneID = pane.paneID
+                    pane.paneID = newPaneID
                     await sleepHandler(fallbackExitDelay)
                     let retryName = "agy-" + UUID().uuidString.prefix(8).lowercased()
                     let retryStart = ["agent", "start", retryName, "--kind", "agy", "--pane", newPaneID, "--"]
                     let retryRes = try await commandRunner(herdr, retryStart + args, max(commandTimeout, 35))
                     if retryRes.status == 0 {
-                        var updatedPane = pane
-                        updatedPane.paneID = newPaneID
-                        restarted.append(updatedPane)
+                        restarted.append(pane)
                     } else {
                         let detail = Self.extractErrorMessage(retryRes)
-                        let msg = "Failed to resume agy in recreated Herdr pane \(newPaneID) (was \(pane.paneID)): \(detail)"
+                        let msg = "Failed to resume agy in recreated Herdr pane \(newPaneID) (was \(oldPaneID)): \(detail)"
                         failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
                         warnings.append(msg)
                     }
@@ -617,7 +712,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     private func readPaneSnapshot(
         paneID: String,
-        using herdr: URL
+        using herdr: URL,
+        requireText: Bool = false
     ) async -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool)? {
         let timeout = min(commandTimeout, 2.0)
         guard let result = try? await commandRunner(
@@ -627,7 +723,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         ), result.status == 0 else {
             return nil
         }
-        let raw = String(decoding: result.stdout, as: UTF8.self)
+        guard let raw = String(data: result.stdout, encoding: .utf8) else { return nil }
+        if requireText {
+            let visible = Self.unwrapPaneReadText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !visible.isEmpty, !visible.hasPrefix("{") else { return nil }
+        }
         return Self.parsePaneStatusSnapshot(raw)
     }
 
@@ -860,10 +960,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
             guard let rawPaneID = item.paneID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawPaneID.isEmpty,
-                  seen.insert(rawPaneID).inserted else {
-                continue
-            }
+                  !rawPaneID.isEmpty, seen.insert(rawPaneID).inserted else { return nil }
             let rawConv = item.agentSession?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
             let convID = (rawConv?.isEmpty == false) ? rawConv : nil
             let rawCwd = item.cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -947,7 +1044,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     ) async -> (flags: [String], pid: Int32, conversationID: String?)? {
         guard let info = try? await commandRunner(
             herdr, ["pane", "process-info", "--pane", pane.paneID], min(commandTimeout, 2)
-        ), info.status == 0, let process = Self.foregroundAgy(from: info.stdout),
+        ), info.status == 0, let process = Self.foregroundAgy(from: info.stdout, paneID: pane.paneID),
            let pid = (process["pid"] ?? process["foreground_pid"]) as? Int32, pid > 0,
            pane.pid == nil || pane.pid == pid else { return nil }
 
@@ -973,10 +1070,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return []
     }
 
-    private static func foregroundAgy(from data: Data) -> [String: Any]? {
+    private static func foregroundAgy(from data: Data, paneID: String) -> [String: Any]? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let result = root["result"] as? [String: Any] ?? root
         let info = result["process_info"] as? [String: Any] ?? result
+        if let reported = info["pane_id"] as? String, reported != paneID { return nil }
         let foreground: [[String: Any]]
         if let processes = info["foreground_processes"] as? [[String: Any]] {
             foreground = processes
@@ -990,7 +1088,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             isAgyBinaryName($0["argv0"] as? String) || isAgyBinaryName($0["name"] as? String)
                 || isAgyBinaryName(processArguments($0).first)
         }
-        return agents.count == 1 ? agents.first : nil
+        guard agents.count == 1, let agent = agents.first else { return nil }
+        if let shell = info["shell_pid"] as? Int32, shell == (agent["pid"] ?? agent["foreground_pid"]) as? Int32 {
+            return nil
+        }
+        return agent
     }
 
     /// Extracts preserved `agy` session flags (`--model`, `--effort`, repeatable `--add-dir`)

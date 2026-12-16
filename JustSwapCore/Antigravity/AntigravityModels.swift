@@ -446,7 +446,7 @@ public enum AntigravitySessionState: String, Codable, Sendable, Equatable {
     }
 }
 
-public enum AntigravitySwitchSource: Sendable, Equatable {
+public enum AntigravitySwitchSource: Codable, Sendable, Equatable {
     case automatic(trigger: String)
     case manual
 
@@ -507,7 +507,7 @@ public struct AntigravitySessionSnapshot: Sendable, Equatable, Identifiable {
     }
 }
 
-public struct AntigravityPendingSwitch: Sendable, Equatable {
+public struct AntigravityPendingSwitch: Codable, Sendable, Equatable {
     public var targetSlot: Int
     public var targetEmail: String
     public var source: AntigravitySwitchSource

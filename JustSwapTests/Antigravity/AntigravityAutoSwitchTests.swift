@@ -417,6 +417,43 @@ struct AntigravityAutoSwitchTests {
         })
     }
 
+    @Test("Restored autoswitch rechecks quota before committing or cancelling", arguments: [false, true])
+    func restoredAutomaticSwitchRechecksQuota(activeRecovered: Bool) async throws {
+        var settings = AntigravitySettings.defaults
+        settings.liveProcessPolicy = .waitUntilClosed
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"], settings: settings)
+        defer { h.cleanup() }
+        func usage(_ used: Double) -> AntigravityUsage {
+            makeUsage(gemini5hUsed: used, geminiWeeklyUsed: 0, geminiWeeklyReset: nil, now: h.clock.now())
+        }
+        await h.seedUsage(email: "a@ex.com", usage: usage(100))
+        await h.seedUsage(email: "b@ex.com", usage: usage(10))
+        h.cli.setRunningPIDs([42])
+        if activeRecovered {
+            await h.engine.coordinator.requestSwitch(
+                toSlot: 2, source: .automatic(trigger: "quota-exhausted"), emergencyQuotaInterrupt: true
+            )
+        } else {
+            await h.engine.runTickOnce(skipRefresh: true)
+        }
+        await h.engine.stop(cancelPending: false)
+
+        h.cli.setRunningPIDs([])
+        if activeRecovered {
+            await h.seedUsage(email: "a@ex.com", usage: usage(20))
+        }
+        let restarted = AntigravityAutoSwitchEngine(
+            vault: h.vault, usageService: h.usageService, cli: h.cli,
+            herdrRestarter: h.herdr, now: { h.clock.now() }
+        )
+        let restored = await restarted.coordinator.reconcileOnStartup()
+        try #require(restored.pendingSwitch?.targetSlot == 2)
+        await restarted.reconcilePendingSwitch()
+        #expect(try await h.vault.loadState().activeAccountNumber == (activeRecovered ? 1 : 2))
+        #expect(await restarted.currentState().lastSwitchAt == (activeRecovered ? nil : h.clock.now()))
+        #expect(await restarted.coordinator.currentState().pendingSwitch == nil)
+    }
+
     @Test func driftedActiveSlotProbesViaIsolatedCLIWithoutDeferring() async throws {
         let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
         defer { h.cleanup() }

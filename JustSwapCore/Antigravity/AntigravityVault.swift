@@ -56,7 +56,12 @@ public enum AntigravityAtomicIO {
             throw AntigravityError.ioFailed("write failed for \(url.lastPathComponent): \(writeErr)")
         }
 
-        _ = fsync(fd)
+        while fsync(fd) != 0 {
+            if errno == EINTR { continue }
+            let err = String(cString: strerror(errno))
+            unlink(tempPath)
+            throw AntigravityError.ioFailed("fsync failed for \(url.lastPathComponent): \(err)")
+        }
         close(fd)
         closed = true
 
@@ -249,6 +254,19 @@ public actor AntigravityVault {
             self.activeAccountNumber = activeAccountNumber
             self.accounts = accounts
         }
+
+        fileprivate func switchIndex(slot: Int, expectedEmail: String?) throws -> Int {
+            let matches = accounts.indices.filter { accounts[$0].number == slot }
+            guard let index = matches.first else { throw AntigravityError.accountNotFound(slot) }
+            let email = accounts[index].email
+            guard matches.count == 1, accounts.count(where: { $0.email.lowercased() == email.lowercased() }) == 1 else {
+                throw AntigravityError.invalidSlot("Ambiguous account in slot \(slot)")
+            }
+            if let expectedEmail, email.lowercased() != expectedEmail.lowercased() {
+                throw AntigravityError.accountMismatch(expected: expectedEmail, actual: email)
+            }
+            return index
+        }
     }
 
     struct ProbeRestoreJournal: Codable, Sendable, Equatable {
@@ -281,6 +299,7 @@ public actor AntigravityVault {
     public nonisolated var accountsURL: URL { directory.appendingPathComponent("accounts.json") }
     public nonisolated var settingsURL: URL { directory.appendingPathComponent("settings.json") }
     public nonisolated var probeJournalURL: URL { directory.appendingPathComponent(".probe-restore.json") }
+    nonisolated var switchJournalURL: URL { directory.appendingPathComponent("switch-recovery.json") }
     public nonisolated var unclaimedDirectoryURL: URL { directory.appendingPathComponent("unclaimed", isDirectory: true) }
     public nonisolated var unclaimedManifestURL: URL { unclaimedDirectoryURL.appendingPathComponent("manifest.json") }
     public nonisolated var logURL: URL { directory.appendingPathComponent("antigravity-swap.log") }
@@ -382,6 +401,10 @@ public actor AntigravityVault {
     public func backupPayload(for slot: Int) async throws -> AntigravityCredentialPayload? {
         let state = try loadStateUnlocked()
         guard let acct = state.accounts.first(where: { $0.number == slot }) else { return nil }
+        return try await backupPayload(for: acct)
+    }
+
+    private func backupPayload(for acct: StoredAccount) async throws -> AntigravityCredentialPayload? {
         let backupAcct = AntigravityLiveSlot.backupAccount(slot: acct.number, email: acct.email)
         guard let raw = try await keychain.read(service: AntigravityLiveSlot.backupService, account: backupAcct) else {
             return nil
@@ -601,26 +624,62 @@ public actor AntigravityVault {
 
     // MARK: - Transactional Switch
 
+    /// Returns false only when both the vault and Keychain still identify the source account.
+    func reconcileInterruptedSwitch(
+        fromSlot: Int, fromEmail: String, toSlot: Int, toEmail: String
+    ) async throws -> Bool {
+        try await withFileLock {
+            _ = try await recoverInterruptedProbeUnlocked()
+            var state = try loadStateUnlocked()
+            let fromIndex = try state.switchIndex(slot: fromSlot, expectedEmail: fromEmail)
+            let toIndex = try state.switchIndex(slot: toSlot, expectedEmail: toEmail)
+            guard state.activeAccountNumber == fromSlot || state.activeAccountNumber == toSlot else {
+                throw AntigravityError.invalidSlot("Account slots changed during the interrupted switch")
+            }
+            guard let live = try await liveCredentialPayload() else {
+                throw AntigravityError.noLiveCredential
+            }
+            if state.activeAccountNumber == toSlot, live.canonicalEmail == toEmail.lowercased() { return true }
+            if state.activeAccountNumber == fromSlot, live.canonicalEmail == fromEmail.lowercased() { return false }
+            guard state.activeAccountNumber == fromSlot, live.canonicalEmail == toEmail.lowercased(),
+                  let saved = try await backupPayload(for: state.accounts[toIndex]),
+                  saved.encodedForKeychain() == live.encodedForKeychain() else {
+                throw AntigravityError.invalidCredential("Cannot confirm the interrupted switch from Keychain")
+            }
+
+            // switchTo saves the outgoing token before updating the live item and accounts.json.
+            guard let outgoing = try await backupPayload(for: state.accounts[fromIndex]),
+                  outgoing.canonicalEmail == fromEmail.lowercased() else {
+                throw AntigravityError.invalidCredential("Cannot confirm the outgoing account backup")
+            }
+            state.accounts[fromIndex].loginExpiresAt = outgoing.expiryDate
+            state.accounts[fromIndex].lastFingerprint = outgoing.refreshTokenFingerprint
+            state.activeAccountNumber = toSlot
+            try saveStateUnlocked(state)
+            return true
+        }
+    }
+
     /// Atomically switches the live Antigravity Keychain to `slot` with full reverse-order rollback on any error.
     @discardableResult
     public func switchTo(
         slot: Int,
         force: Bool = false,
         trigger: String? = nil,
-        recordHistory: Bool = true
+        recordHistory: Bool = true,
+        expectedEmail: String? = nil
     ) async throws -> AntigravitySwitchResult {
         try await withFileLock {
             _ = try await recoverInterruptedProbeUnlocked()
             var state = try loadStateUnlocked()
-            guard let target = state.accounts.first(where: { $0.number == slot }) else {
-                throw AntigravityError.accountNotFound(slot)
-            }
-
-            let targetBackupKey = AntigravityLiveSlot.backupAccount(slot: target.number, email: target.email)
-            guard let targetRaw = try await keychain.read(service: AntigravityLiveSlot.backupService, account: targetBackupKey) else {
+            let targetIndex = try state.switchIndex(slot: slot, expectedEmail: expectedEmail)
+            let target = state.accounts[targetIndex]
+            guard let targetPayload = try await backupPayload(for: target) else {
                 throw AntigravityError.missingBackupCredential(slot: slot)
             }
-            let targetPayload = try AntigravityCredentialPayload.decode(raw: targetRaw)
+            guard targetPayload.canonicalEmail == target.email.lowercased() else {
+                throw AntigravityError.accountMismatch(expected: target.email, actual: targetPayload.email)
+            }
 
             let outgoing = state.activeAccountNumber.flatMap { activeNum in
                 state.accounts.first(where: { $0.number == activeNum })
@@ -1169,6 +1228,9 @@ public actor AntigravityVault {
     public func purgeAll() async throws {
         try await withFileLock {
             let state = (try? loadStateUnlocked()) ?? VaultState()
+            if FileManager.default.fileExists(atPath: switchJournalURL.path) {
+                try FileManager.default.removeItem(at: switchJournalURL)
+            }
             for acct in state.accounts {
                 let key = AntigravityLiveSlot.backupAccount(slot: acct.number, email: acct.email)
                 let prevKey = AntigravityLiveSlot.previousBackupAccount(slot: acct.number, email: acct.email)

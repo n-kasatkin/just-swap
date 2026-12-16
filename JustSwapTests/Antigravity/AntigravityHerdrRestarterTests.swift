@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import JustSwapCore
 
@@ -466,6 +467,27 @@ struct AntigravityHerdrRestarterTests {
         #expect(launched.restartedPanes == [recreated])
     }
 
+    @Test("Failed launch in a replacement tab retains the new pane for recovery")
+    func failedLaunchRetainsRecreatedPane() async {
+        let restarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args.prefix(2) == ["tab", "create"] {
+                    let tab = #"{"result":{"root_pane":{"pane_id":"w1:p99"}}}"#
+                    return ProcessResult(status: 0, stdout: Data(tab.utf8), stderr: Data())
+                }
+                let error = args.contains("w1:p5") ? "agent_pane_not_found" : "agent unavailable"
+                return ProcessResult(status: 1, stdout: Data(), stderr: Data(error.utf8))
+            },
+            sleepHandler: { _ in }
+        )
+        let original = AntigravityHerdrPane(paneID: "w1:p5", conversationID: "conv-work-5")
+        let launch = await restarter.launchAgyPanes([original])
+        var replacement = original
+        replacement.paneID = "w1:p99"
+        #expect(launch.failedPanes.map(\.pane) == [replacement])
+    }
+
     @Test("A slow agy exit leaves the original shell available for resume")
     func resumesInOriginalPaneAfterSlowExit() async {
         actor Terminal {
@@ -507,6 +529,70 @@ struct AntigravityHerdrRestarterTests {
         ])
         #expect(result.restartedPanes.map(\.paneID) == ["p1"])
         #expect(result.restartedPanes.first?.conversationID == "slow")
+    }
+
+    private func stopHungPane(reusePID: Bool) async -> AntigravityHerdrRestartResult {
+        struct Session {
+            var elapsed: Duration = .zero
+            var terminatingSince: Duration?
+            var exited = false
+        }
+        let session = OSAllocatedUnfairLock(initialState: Session())
+        var restarter = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
+                let output: String
+                if args == ["agent", "list"] {
+                    output = session.withLock { $0.exited }
+                        ? #"{"result":{"agents":[]}}"#
+                        : #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","pid":77,"agent_session":{"value":"stuck"}}]}}"#
+                } else {
+                    output = "auto mode"
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { duration in session.withLock { $0.elapsed += duration } }
+        )
+        restarter.processIdentity = { pid in
+            guard pid == 77 else { return .unknown }
+            return session.withLock { state in
+                if state.exited { return .exited }
+                let replaced = reusePID && state.terminatingSince != nil
+                return .running(path: "/bin/agy", seconds: 100, microseconds: replaced ? 2 : 1)
+            }
+        }
+        restarter.sendSignal = { pid, signal in
+            guard pid == 77 else { return false }
+            return session.withLock { state in
+                if signal == SIGTERM, state.elapsed >= .seconds(13) {
+                    state.terminatingSince = state.elapsed
+                    return true
+                }
+                guard signal == SIGKILL, let start = state.terminatingSince,
+                      state.elapsed - start >= .seconds(7) else { return false }
+                state.exited = true
+                return true
+            }
+        }
+        return await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "stuck", status: "idle")],
+            allowInterruptWorking: false, shouldEscalate: { true }
+        )
+    }
+
+    @Test("Smart switching can resume a hung session after both shutdown grace periods")
+    func stopsHungSessionForSmartSwitch() async {
+        let result = await stopHungPane(reusePID: false)
+        #expect(result.restartedPanes.map(\.conversationID) == ["stuck"])
+        #expect(result.failedPanes.isEmpty)
+    }
+
+    @Test("A new agy process reusing the same PID after termination keeps the pane occupied")
+    func protectsReusedPIDDuringSmartSwitch() async {
+        let result = await stopHungPane(reusePID: true)
+        #expect(result.restartedPanes.isEmpty)
+        #expect(result.failedPanes.map(\.pane.paneID) == ["p1"])
     }
 
     @Test("A shell or unknown foreground process blocks the switch before any session is interrupted")

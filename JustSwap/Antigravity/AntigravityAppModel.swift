@@ -41,6 +41,8 @@ final class AntigravityAppModel {
     @ObservationIgnored private let notifier = Notifier()
     @ObservationIgnored private var timers: [Timer] = []
     @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
+    @ObservationIgnored private var startupTask: Task<Void, Never>?
+    @ObservationIgnored private var startupComplete = false
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var coordinatorTask: Task<Void, Never>?
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
@@ -134,23 +136,27 @@ final class AntigravityAppModel {
         if !previewWindow {
             notifier.requestAuthorization()
         }
-        Task {
+        startupTask = Task {
             _ = try? await vault.recoverInterruptedProbeIfNeeded()
-            coordinatorState = await coordinator.reconcileOnStartup()
+            guard !Task.isCancelled else { return }
+            coordinatorState = await coordinator.reconcileOnStartup(automaticEnabled: autoEnabled && autoswitchAvailable)
             await reloadAll()
+            guard !Task.isCancelled else { return }
             startEventSubscription()
             startCoordinatorSubscription()
+            startupComplete = true
             applyAutoEnabled()
         }
         schedule(every: 30, tolerance: 5) { model in
             await model.reload()
         }
         schedule(every: 2, tolerance: 0.5) { model in
-            guard !model.isReconcilingTick else { return }
+            guard model.startupComplete, !model.isReconcilingTick else { return }
             model.isReconcilingTick = true
             defer { model.isReconcilingTick = false }
 
-            if model.coordinatorState.pendingSwitch != nil {
+            let recovering = await model.coordinator.hasDurableRecovery
+            if recovering || model.coordinatorState.pendingSwitch != nil {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
                     if case .failed(let message) = outcome {
                         model.actionError = message
@@ -167,10 +173,7 @@ final class AntigravityAppModel {
                 }
             }
 
-            let pending = await model.coordinator.currentState().pendingSwitch
-            let canRunWatchdog = pending == nil
-                || (pending?.source.isAutomatic == true && pending?.emergencyQuotaInterrupt == false)
-            if model.autoEnabled && model.autoswitchAvailable && canRunWatchdog {
+            if model.startupComplete && model.autoEnabled && model.autoswitchAvailable {
                 let task = Task { [engine = model.engine] in
                     _ = await engine.checkQuotaExhaustionWatchdog()
                 }
@@ -187,6 +190,9 @@ final class AntigravityAppModel {
     }
 
     func shutdown() {
+        startupComplete = false
+        startupTask?.cancel()
+        startupTask = nil
         for t in timers { t.invalidate() }
         timers.removeAll()
         eventTask?.cancel()
@@ -200,14 +206,14 @@ final class AntigravityAppModel {
         noBrowserSession = nil
         autoStatus = .stopped
         let eng = engine
-        Task { await eng.stop() }
+        Task { await eng.stop(cancelPending: false) }
     }
 
     private func schedule(every interval: TimeInterval, tolerance: TimeInterval,
                           _ action: @escaping @MainActor (AntigravityAppModel) async -> Void) {
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.startupComplete else { return }
                 await action(self)
             }
         }
@@ -244,8 +250,8 @@ final class AntigravityAppModel {
     }
 
     private func applyAutoEnabled() {
+        guard startupComplete else { return }
         let eng = engine
-        let coord = coordinator
         if autoEnabled && autoswitchAvailable {
             autoStatus = .starting
             Task { await eng.start() }
@@ -254,10 +260,7 @@ final class AntigravityAppModel {
             watchdogTask = nil
             autoStatus = .stopped
             nextPollAt = nil
-            Task {
-                await eng.stop()
-                await coord.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
-            }
+            Task { await eng.stop() }
         }
     }
 
@@ -826,7 +829,7 @@ final class AntigravityAppModel {
         pageError = nil
         defer { listBusy = false }
         do {
-            try await vault.purgeAll()
+            try await coordinator.purgeAll()
             await usageService.store.clearAll()
             geminiSamples.removeAll()
             notice = "Removed all Antigravity data"

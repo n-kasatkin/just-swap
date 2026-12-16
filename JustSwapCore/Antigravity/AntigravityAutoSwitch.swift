@@ -154,7 +154,8 @@ public actor AntigravityAutoSwitchEngine {
 
     private var state: PersistedState
     private var lastWatchdogEventDate: Date
-    private var watchdogInFlight = false
+    private var automaticEnabled = true
+    private var evaluationInFlight = false
     private var watchdogEvictedAtBySlot: [Int: Date] = [:]
     private var pendingLeftContext: (fromSlot: Int, rawHeadroom: Double?)?
     private var loopTask: Task<Void, Never>?
@@ -227,25 +228,36 @@ public actor AntigravityAutoSwitchEngine {
 
     public func start() {
         guard loopTask == nil else { return }
+        automaticEnabled = true
         lastWatchdogEventDate = max(lastWatchdogEventDate, now())
         loopTask = Task { [weak self] in
             await self?.runLoop()
         }
     }
 
-    public func stop() {
+    public func stop(cancelPending: Bool = true) async {
+        automaticEnabled = false
         loopTask?.cancel()
         loopTask = nil
         pendingLeftContext = nil
         wake()
-        let coord = coordinator
-        Task { await coord.cancelPendingAutomaticSwitch(reason: "Autoswitch stopped") }
+        if cancelPending {
+            await coordinator.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
+        }
     }
 
     /// Reconciles any pending switch through the coordinator and, if a deferred automatic
     /// switch commits, updates/persists cooldown and anti-flap state and publishes `.switched`.
     @discardableResult
     public func reconcilePendingSwitch() async -> AntigravitySwitchOutcome? {
+        guard !evaluationInFlight else { return nil }
+        evaluationInFlight = true
+        defer { evaluationInFlight = false }
+
+        // A restored decision has no live quota re-selection closure.
+        if await coordinator.needsAutomaticRevalidation {
+            return await evaluateTick(skipRefresh: false).outcome
+        }
         let outcome = await coordinator.reconcileAndProcessPending()
         guard case .switched(let coordinated) = outcome else {
             return outcome
@@ -282,22 +294,26 @@ public actor AntigravityAutoSwitchEngine {
         return outcome
     }
 
+    private func canEvaluateAutomaticSwitch() async -> Bool {
+        guard !(await coordinator.hasDurableRecovery) else { return false }
+        if let pending = await coordinator.currentState().pendingSwitch,
+           !pending.source.isAutomatic {
+            return false
+        }
+        return automaticEnabled && !Task.isCancelled
+    }
+
     /// Scans recent `agy` CLI logs for hard HTTP 429 / `RESOURCE_EXHAUSTED` quota errors while
     /// interactive `agy` sessions are running, and triggers an emergency quota-interrupt switch
     /// when a healthy alternative slot is available.
     @discardableResult
     public func checkQuotaExhaustionWatchdog(now overrideNow: Date? = nil) async -> AntigravitySwitchOutcome? {
-        guard !watchdogInFlight else { return nil }
-        watchdogInFlight = true
-        defer { watchdogInFlight = false }
+        guard !evaluationInFlight else { return nil }
+        evaluationInFlight = true
+        defer { evaluationInFlight = false }
 
         let checkNow = overrideNow ?? now()
-        guard !cli.runningAgyPIDs().isEmpty else { return nil }
-
-        if let pending = await coordinator.currentState().pendingSwitch,
-           !pending.source.isAutomatic || pending.emergencyQuotaInterrupt {
-            return nil
-        }
+        guard await canEvaluateAutomaticSwitch(), !cli.runningAgyPIDs().isEmpty else { return nil }
 
         guard let signal = detectExhaustion(lastWatchdogEventDate, checkNow),
               signal.detectedAt >= lastWatchdogEventDate else {
@@ -440,6 +456,7 @@ public actor AntigravityAutoSwitchEngine {
             level: "INFO",
             message: "Quota exhaustion detected (\(signal.reason)); requesting emergency switch to slot \(target.account.number)"
         )
+        guard await canEvaluateAutomaticSwitch() else { return nil }
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
             source: .automatic(trigger: "quota-exhausted"),
@@ -506,7 +523,6 @@ public actor AntigravityAutoSwitchEngine {
 
             await interruptibleSleep(seconds: sleepSeconds)
         }
-        loopTask = nil
     }
 
     private func interruptibleSleep(seconds: TimeInterval) async {
@@ -539,6 +555,14 @@ public actor AntigravityAutoSwitchEngine {
     /// 5. Execute transactional switch if warranted and persist `autoswitch_state.json`.
     @discardableResult
     public func runTickOnce(skipRefresh: Bool = false) async -> [AntigravityAutoEvent] {
+        guard !evaluationInFlight else { return [] }
+        evaluationInFlight = true
+        defer { evaluationInFlight = false }
+        return await evaluateTick(skipRefresh: skipRefresh).events
+    }
+
+    private func evaluateTick(skipRefresh: Bool) async -> (events: [AntigravityAutoEvent], outcome: AntigravitySwitchOutcome?) {
+        guard await canEvaluateAutomaticSwitch() else { return ([], nil) }
         var emitted: [AntigravityAutoEvent] = []
 
         let currentNow = now()
@@ -547,7 +571,7 @@ public actor AntigravityAutoSwitchEngine {
             settings = try await vault.loadSettings()
         } catch {
             emitted.append(await publish(.error(timestamp: currentNow, message: error.localizedDescription)))
-            return emitted
+            return (emitted, .failed(error.localizedDescription))
         }
 
         // 1. Keychain drift guard (never overwrite live Keychain while agy sessions are active).
@@ -568,12 +592,6 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        // Advance any pending manual switch before evaluating automatic rules.
-        let coordState = await coordinator.currentState()
-        if let pending = coordState.pendingSwitch, !pending.source.isAutomatic {
-            _ = await coordinator.reconcileAndProcessPending()
-        }
-
         // 2. Load roster and optionally refresh due slots.
         var roster: AntigravityRoster
         do {
@@ -589,12 +607,12 @@ public actor AntigravityAutoSwitchEngine {
             }
         } catch {
             emitted.append(await publish(.error(timestamp: now(), message: error.localizedDescription)))
-            return emitted
+            return (emitted, .failed(error.localizedDescription))
         }
 
         guard let active = roster.activeAccount else {
             emitted.append(await publish(.noSwitch(timestamp: now(), reason: "no-active-account", detail: "No active Antigravity slot configured")))
-            return emitted
+            return (emitted, nil)
         }
 
         let tickNow = now()
@@ -727,8 +745,10 @@ public actor AntigravityAutoSwitchEngine {
                 reason: "unhealthy-wait",
                 detail: "Active slot unreadable (\(state.consecutiveUnhealthyTicks)/\(settings.unhealthyTicks))"
             )))
-            return emitted
+            return (emitted, nil)
         }
+
+        guard await canEvaluateAutomaticSwitch() else { return (emitted, nil) }
 
         // Check if active is healthy and below line when strategy doesn't leave early.
         let strategy = settings.strategy
@@ -744,7 +764,7 @@ public actor AntigravityAutoSwitchEngine {
                     detail: "\(b.bucket.window) \(Int(b.bucket.usedPct.rounded()))% < \(Int(b.line.rounded()))%"
                 )))
             }
-            return emitted
+            return (emitted, nil)
         }
 
         // Cooldown enforcement (bypassed only on hard emergencies).
@@ -757,7 +777,7 @@ public actor AntigravityAutoSwitchEngine {
                     reason: "cooldown",
                     detail: "Cooldown active (\(remaining)s remaining)"
                 )))
-                return emitted
+                return (emitted, nil)
             }
         }
 
@@ -990,7 +1010,7 @@ public actor AntigravityAutoSwitchEngine {
                     detail: "No qualifying target slot for strategy '\(strategy)'"
                 )))
             }
-            return emitted
+            return (emitted, nil)
         }
 
         // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
@@ -1063,7 +1083,7 @@ public actor AntigravityAutoSwitchEngine {
             emitted.append(await publish(.error(timestamp: now(), message: message)))
         }
 
-        return emitted
+        return (emitted, outcome)
     }
 
     private func recordAutomaticSwitch(

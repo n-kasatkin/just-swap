@@ -61,12 +61,29 @@ uv pip install --quiet --python "$DEST/bin/python3" --break-system-packages --no
 # Console-script shims carry this build directory's absolute path; the app
 # runs `python3 -m claude_swap` instead.
 find "$DEST/bin" -type f ! -name "python$PY_VER" -delete
-SITE="$DEST/lib/python$PY_VER/site-packages"
+STDLIB="$DEST/lib/python$PY_VER"
+SITE="$STDLIB/site-packages"
+rm -f "$SITE"/*.dist-info/{direct_url,uv_cache}.json
 find "$SITE" -depth -type d \( -name tests -o -name test \) -exec rm -rf {} +
 find "$DEST" -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+# Remove uv's install prefix and the upstream Python builder's paths.
+"$PY_EXE" -I -B - "$PY_HOME" "$STDLIB" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+stdlib = Path(sys.argv[2])
+for path in (*stdlib.glob("_sysconfigdata*.py"), *stdlib.glob("_sysconfig_vars*.json")):
+    data = path.read_text().replace(sys.argv[1], "/python")
+    data = re.sub(r"/Users/[^/]+/\.local", "/python/.local", data)
+    data = re.sub(r"(?:/private)?/tmp/tmp[\w-]+", "/build", data)
+    path.write_text(data)
+PY
+
 # Fresh bytecode baked in once, hash-checked never: the signed bundle is
 # read-only at run time (the app also passes -B).
-"$DEST/bin/python3" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash "$DEST/lib/python$PY_VER" >/dev/null || true
+"$DEST/bin/python3" -I -B -m compileall -q -j 2 -s "$DEST" -p /python --invalidation-mode unchecked-hash "$STDLIB"
 
 # The vendored snapshot names its commit in COMMIT; a checkout is asked directly.
 if [[ -f "$CORE_PATH/COMMIT" ]]; then
@@ -79,6 +96,9 @@ else
 fi
 echo "$COMMIT" > "$RES/core-commit.txt"
 echo "embed-python: core commit $COMMIT"
+
+# Changing the install name invalidates the signature, so do it after the last Python run.
+install_name_tool -id "@rpath/libpython$PY_VER.dylib" "$DEST/lib/libpython$PY_VER.dylib"
 
 # Inside-out: deepest Mach-O first, the interpreter last.
 SIGN_ARGS=(--force --sign "$IDENTITY" --options runtime)

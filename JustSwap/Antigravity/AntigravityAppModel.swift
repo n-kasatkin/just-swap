@@ -152,7 +152,9 @@ final class AntigravityAppModel {
 
             if model.coordinatorState.pendingSwitch != nil {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
-                    if case .switched(let res) = outcome, !res.source.isAutomatic {
+                    if case .failed(let message) = outcome {
+                        model.actionError = message
+                    } else if case .switched(let res) = outcome, !res.source.isAutomatic {
                         if !res.warnings.isEmpty {
                             model.notice = res.warnings.joined(separator: " · ")
                         }

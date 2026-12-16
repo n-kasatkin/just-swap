@@ -165,6 +165,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     public typealias BinaryResolver = @Sendable () -> URL?
 
     private let binaryResolver: BinaryResolver
+    private let cliDirectory: URL
     private let commandRunner: CommandRunner
     private let sleepHandler: SleepHandler
     private let interruptDelay: Duration
@@ -184,11 +185,12 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         interruptDelay: Duration = .milliseconds(250),
         exitDelay: Duration = .milliseconds(1000),
         fallbackExitDelay: Duration = .milliseconds(500),
-        exitPollAttempts: Int = 10,
-        exitPollInterval: Duration = .milliseconds(300),
+        exitPollAttempts: Int = 25,
+        exitPollInterval: Duration = .milliseconds(500),
         commandTimeout: TimeInterval = 5.0
     ) {
         let env = Self.makeEnvironment(from: environment, homeDirectory: homeDirectory)
+        cliDirectory = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
         if let binaryResolver {
             self.binaryResolver = binaryResolver
         } else {
@@ -231,7 +233,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     error: Self.extractErrorMessage(result)
                 )
             }
-            var panes = Self.parseAgyPanes(from: result.stdout)
+            guard var panes = Self.decodeAgyPanes(from: result.stdout) else {
+                return AntigravityHerdrInspection(error: "Invalid Herdr agent list")
+            }
             for idx in panes.indices {
                 if let snapshot = await readPaneSnapshot(paneID: panes[idx].paneID, using: herdr) {
                     if snapshot.modeFound {
@@ -244,16 +248,14 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                         panes[idx].accountShortName = shortName
                     }
                 }
-                let extraArgs = await readPaneExtraArgs(paneID: panes[idx].paneID, pid: panes[idx].pid, using: herdr)
-                if !extraArgs.isEmpty {
-                    panes[idx].extraArgs = extraArgs
+                if let process = await readPaneProcess(panes[idx], using: herdr) {
+                    panes[idx].extraArgs = process.flags
+                    panes[idx].pid = process.pid
+                    panes[idx].conversationID = process.conversationID
                 }
             }
-            return AntigravityHerdrInspection(
-                available: true,
-                panes: panes,
-                error: nil
-            )
+            resolveParentConversations(in: &panes)
+            return AntigravityHerdrInspection(available: true, panes: panes)
         } catch {
             return AntigravityHerdrInspection(available: false, panes: [], error: error.localizedDescription)
         }
@@ -262,7 +264,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     /// Resumes only verified-idle panes that carry an exact conversation ID.
     /// Busy panes or panes without a conversation ID are never interrupted or guessed.
     public func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
-        let stopped = await stopAgyPanes(panes)
+        let stopped = await stopAgyPanes(panes, allowInterruptWorking: false, requireAll: false)
         let launched = await launchAgyPanes(stopped.restartedPanes)
         return AntigravityHerdrRestartResult(
             restartedPanes: launched.restartedPanes,
@@ -285,9 +287,21 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         _ panes: [AntigravityHerdrPane],
         allowInterruptWorking: Bool = false
     ) async -> AntigravityHerdrRestartResult {
+        await stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking, requireAll: true)
+    }
+
+    private func stopAgyPanes(
+        _ panes: [AntigravityHerdrPane],
+        allowInterruptWorking: Bool,
+        requireAll: Bool
+    ) async -> AntigravityHerdrRestartResult {
         guard !panes.isEmpty else { return AntigravityHerdrRestartResult() }
         guard let herdr = binaryResolver(), let live = await listAgyPanes(using: herdr) else {
-            return Self.unavailable(panes)
+            let reason = "Cannot inspect Herdr sessions"
+            return AntigravityHerdrRestartResult(
+                blockedPanes: panes.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
+                warnings: [reason]
+            )
         }
 
         var eligible: [AntigravityHerdrPane] = []
@@ -312,6 +326,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             guard let livePane = live.first(where: {
                 $0.paneID == pane.paneID
                     && $0.conversationID == pane.conversationID
+                    && (pane.pid == nil || $0.pid == nil || pane.pid == $0.pid)
                     && (allowInterruptWorking || $0.isVerifiedIdle)
             }) else {
                 let reason = allowInterruptWorking
@@ -322,6 +337,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
 
+            candidate.pid = livePane.pid ?? candidate.pid
             if candidate.cwd == nil { candidate.cwd = livePane.cwd }
             if candidate.workspaceID == nil { candidate.workspaceID = livePane.workspaceID }
             if candidate.tabLabel == nil { candidate.tabLabel = livePane.tabLabel }
@@ -349,18 +365,21 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     candidate.accountShortName = shortName
                 }
             }
-            let observedArgs = await readPaneExtraArgs(
-                paneID: candidate.paneID,
-                pid: livePane.pid ?? candidate.pid,
-                using: herdr
-            )
-            if !observedArgs.isEmpty {
-                candidate.extraArgs = observedArgs
+            guard let process = await readPaneProcess(candidate, using: herdr) else {
+                let reason = "Cannot verify foreground agy process in Herdr pane \(pane.paneID)"
+                blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
+                warnings.append(reason)
+                continue
+            }
+            candidate.pid = process.pid
+            if !process.flags.isEmpty {
+                candidate.extraArgs = process.flags
             }
             eligible.append(candidate)
         }
 
-        guard !eligible.isEmpty else {
+        // A switch needs every pane. A standalone restart may skip unsafe panes.
+        guard !eligible.isEmpty, !requireAll || blocked.isEmpty else {
             return AntigravityHerdrRestartResult(
                 restartedPanes: [],
                 failedPanes: [],
@@ -375,55 +394,29 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
         await sleepHandler(interruptDelay)
 
-        for pane in eligible {
-            _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
+        // A second interrupt confirms exit only while the same agy session is still foreground.
+        if let current = await listAgyPanes(using: herdr) {
+            for pane in eligible {
+                guard current.contains(where: {
+                    $0.paneID == pane.paneID && $0.conversationID == pane.conversationID
+                        && ($0.pid == nil || $0.pid == pane.pid)
+                }), await readPaneProcess(pane, using: herdr) != nil else { continue }
+                _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
+            }
         }
         await sleepHandler(exitDelay)
 
+        // Slow exits can leave input queued for the shell. Only observe from here on.
+        let targetIDs = Set(eligible.map(\.paneID))
         var confirmedExitedIDs: Set<String> = []
-
-        // If any targeted eligible pane is still listed in `herdr agent list`, fall back to ctrl+d
-        // ONLY when `herdr pane process-info` explicitly confirms `agy` is still in the foreground
-        // (never send ctrl+d to an interactive shell like zsh/bash/fish, which would close the pane).
-        if let remaining = await listAgyPanes(using: herdr) {
-            let remainingIDs = Set(remaining.map(\.paneID))
-            for pane in eligible where !remainingIDs.contains(pane.paneID) {
-                confirmedExitedIDs.insert(pane.paneID)
+        let maxAttempts = max(1, exitPollAttempts)
+        for attempt in 0..<maxAttempts {
+            if let current = await listAgyPanes(using: herdr, resolveParents: false) {
+                confirmedExitedIDs = targetIDs.subtracting(current.map(\.paneID))
+                if confirmedExitedIDs == targetIDs { break }
             }
-            let stillRunning = eligible.filter { remainingIDs.contains($0.paneID) }
-            if !stillRunning.isEmpty {
-                var sentCtrlD = false
-                for pane in stillRunning {
-                    if await isAgyStillForeground(paneID: pane.paneID, using: herdr) {
-                        _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+d"], commandTimeout)
-                        sentCtrlD = true
-                    }
-                }
-                if sentCtrlD {
-                    await sleepHandler(fallbackExitDelay)
-                }
-            }
-        }
-
-        // Poll until every remaining eligible pane is confirmed gone from `herdr agent list`
-        // before running a shell command in that pane.
-        var pendingExitIDs = Set(eligible.map(\.paneID)).subtracting(confirmedExitedIDs)
-        if !pendingExitIDs.isEmpty {
-            let maxAttempts = max(1, exitPollAttempts)
-            for attempt in 0..<maxAttempts {
-                if let current = await listAgyPanes(using: herdr) {
-                    let liveIDs = Set(current.map(\.paneID))
-                    for id in pendingExitIDs where !liveIDs.contains(id) {
-                        confirmedExitedIDs.insert(id)
-                    }
-                    pendingExitIDs.subtract(confirmedExitedIDs)
-                    if pendingExitIDs.isEmpty {
-                        break
-                    }
-                }
-                if attempt + 1 < maxAttempts {
-                    await sleepHandler(exitPollInterval)
-                }
+            if attempt + 1 < maxAttempts {
+                await sleepHandler(exitPollInterval)
             }
         }
 
@@ -547,12 +540,79 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     // MARK: - Helpers
 
-    private func listAgyPanes(using herdr: URL) async -> [AntigravityHerdrPane]? {
+    private func listAgyPanes(using herdr: URL, resolveParents: Bool = true) async -> [AntigravityHerdrPane]? {
         guard let result = try? await commandRunner(herdr, ["agent", "list"], commandTimeout),
-              result.status == 0 else {
+              result.status == 0, var panes = Self.decodeAgyPanes(from: result.stdout) else {
             return nil
         }
-        return Self.decodeAgyPanes(from: result.stdout)
+        guard resolveParents else { return panes }
+        for idx in panes.indices where panes[idx].conversationID == nil {
+            let process = await readPaneProcess(panes[idx], using: herdr)
+            panes[idx].conversationID = process?.conversationID
+            panes[idx].pid = process?.pid
+        }
+        resolveParentConversations(in: &panes)
+        return panes
+    }
+
+    // Herdr can report a subagent's ID. Only follow links confirmed by agy's own metadata.
+    private func resolveParentConversations(in panes: inout [AntigravityHerdrPane]) {
+        let fm = FileManager.default
+        let brainDirectory = cliDirectory.appendingPathComponent("brain", isDirectory: true)
+        guard panes.contains(where: { $0.conversationID.flatMap(UUID.init(uuidString:)) != nil }),
+              let names = try? fm.contentsOfDirectory(atPath: brainDirectory.path) else { return }
+        let parents = names.compactMap { name -> (id: String, directory: String)? in
+            guard UUID(uuidString: name) != nil else { return nil }
+            let path = "\(brainDirectory.path)/\(name)/.system_generated/subagents"
+            return fm.fileExists(atPath: path) ? (name, path) : nil
+        }
+
+        func root(of id: String) -> String? {
+            guard UUID(uuidString: id) != nil else { return id }
+            var current = id
+            var seen = Set<String>()
+            while seen.insert(current.lowercased()).inserted {
+                var next: String?
+                for parent in parents {
+                    let path = "\(parent.directory)/\(current).json"
+                    guard fm.fileExists(atPath: path) else { continue }
+                    guard next == nil,
+                          let data = fm.contents(atPath: path),
+                          let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let child = record["conversationId"] as? String,
+                          child.lowercased() == current.lowercased() else { return nil }
+                    next = parent.id
+                }
+                guard let next else { return current }
+                current = next
+            }
+            return nil
+        }
+
+        for idx in panes.indices {
+            panes[idx].conversationID = panes[idx].conversationID.flatMap(root)
+        }
+    }
+
+    // The startup --conversation argument can be stale after switching sessions inside agy.
+    private func activeConversationID(pid: Int32) async -> String? {
+        guard let result = try? await commandRunner(
+            URL(fileURLWithPath: "/usr/sbin/lsof"), ["-nP", "-a", "-p", String(pid), "-Fn"], min(commandTimeout, 2)
+        ), result.status == 0 else { return nil }
+
+        let prefix = "n\(cliDirectory.path)/presence/"
+        let lines = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isNewline)
+        guard let process = lines.first, process == "p\(pid)" else { return nil }
+        var id: String?
+        for line in lines.dropFirst() {
+            if line.hasPrefix("p") { return nil }
+            guard line.hasPrefix(prefix), line.hasSuffix(".lock") else { continue }
+            let value = String(line.dropFirst(prefix.count).dropLast(".lock".count))
+            guard UUID(uuidString: value) != nil else { continue }
+            if let id, id != value { return nil }
+            id = value
+        }
+        return id
     }
 
     private func readPaneSnapshot(
@@ -838,23 +898,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return panes
     }
 
-    private struct ParsedProcessInfo {
-        var hasForegroundInfo: Bool
-        var agyForeground: Bool
-        var args: [String]?
-        var commandLine: String?
-        var pid: Int32?
-    }
-
-    private func isAgyStillForeground(paneID: String, using herdr: URL) async -> Bool {
-        let timeout = min(commandTimeout, 2.0)
-        guard let info = try? await commandRunner(herdr, ["pane", "process-info", "--pane", paneID], timeout),
-              info.status == 0 else {
-            return false
-        }
-        return Self.parseProcessInfo(from: info.stdout).agyForeground
-    }
-
     private func recreatePane(for pane: AntigravityHerdrPane, using herdr: URL) async -> String? {
         var createArgs = ["tab", "create", "--no-focus"]
         if let ws = pane.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
@@ -899,37 +942,19 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return nil
     }
 
-    private func readPaneExtraArgs(paneID: String, pid: Int32?, using herdr: URL) async -> [String] {
-        let timeout = min(commandTimeout, 2.0)
-        var resolvedPID = pid
+    private func readPaneProcess(
+        _ pane: AntigravityHerdrPane, using herdr: URL
+    ) async -> (flags: [String], pid: Int32, conversationID: String?)? {
+        guard let info = try? await commandRunner(
+            herdr, ["pane", "process-info", "--pane", pane.paneID], min(commandTimeout, 2)
+        ), info.status == 0, let process = Self.foregroundAgy(from: info.stdout),
+           let pid = (process["pid"] ?? process["foreground_pid"]) as? Int32, pid > 0,
+           pane.pid == nil || pane.pid == pid else { return nil }
 
-        if let info = try? await commandRunner(herdr, ["pane", "process-info", "--pane", paneID], timeout),
-           info.status == 0 {
-            let parsed = Self.parseProcessInfo(from: info.stdout)
-            if let args = parsed.args {
-                return Self.extractPreservedFlags(fromArguments: args)
-            }
-            if let cmdline = parsed.commandLine {
-                return Self.extractPreservedFlags(fromCommandLine: cmdline)
-            }
-            if parsed.hasForegroundInfo {
-                return []
-            }
-            if resolvedPID == nil {
-                resolvedPID = parsed.pid
-            }
-        }
-
-        guard let targetPID = resolvedPID, targetPID > 0 else { return [] }
-        guard let psResult = try? await commandRunner(
-            URL(fileURLWithPath: "/bin/ps"),
-            ["-p", String(targetPID), "-o", "args="],
-            timeout
-        ), psResult.status == 0 else {
-            return []
-        }
-        let line = String(decoding: psResult.stdout, as: UTF8.self)
-        return Self.extractPreservedFlags(fromCommandLine: line)
+        let args = Self.processArguments(process)
+        var id = pane.conversationID
+        if id == nil { id = await activeConversationID(pid: pid) }
+        return (Self.extractPreservedFlags(fromArguments: args), pid, id)
     }
 
     private static func isAgyBinaryName(_ raw: String?) -> Bool {
@@ -940,131 +965,32 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return base == "agy" || base == "antigravity"
     }
 
-    private static func isAgyProcessDict(_ dict: [String: Any]) -> Bool {
-        if isAgyBinaryName(dict["argv0"] as? String) || isAgyBinaryName(dict["name"] as? String) {
-            return true
+    private static func processArguments(_ process: [String: Any]) -> [String] {
+        for key in ["argv", "args", "command_args", "cmdline", "command_line", "command"] {
+            if let args = process[key] as? [String], !args.isEmpty { return args }
+            if let line = process[key] as? String, !line.isEmpty { return tokenizeCommandLine(line) }
         }
-        for key in ["argv", "args", "command_args"] {
-            if let arr = dict[key] as? [String], isAgyBinaryName(arr.first) {
-                return true
-            }
-        }
-        for key in ["cmdline", "command_line", "command"] {
-            if let arr = dict[key] as? [String], isAgyBinaryName(arr.first) {
-                return true
-            }
-            if let str = dict[key] as? String, isAgyBinaryName(tokenizeCommandLine(str).first) {
-                return true
-            }
-        }
-        return false
+        return []
     }
 
-    private static func extractProcessFields(from dict: [String: Any]) -> (args: [String]?, commandLine: String?, pid: Int32?) {
-        var foundArgs: [String]?
-        var foundCommandLine: String?
-        var foundPID: Int32?
-
-        for key in ["argv", "args", "command_args"] {
-            if let arr = dict[key] as? [String], !arr.isEmpty {
-                foundArgs = arr
-                break
-            }
-        }
-        for key in ["cmdline", "command_line", "command"] {
-            if let arr = dict[key] as? [String], !arr.isEmpty, foundArgs == nil {
-                foundArgs = arr
-                break
-            }
-            if let str = dict[key] as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                foundCommandLine = str
-                break
-            }
-        }
-        for key in ["pid", "foreground_pid"] {
-            if let num = dict[key] as? NSNumber {
-                foundPID = num.int32Value
-                break
-            }
-        }
-        return (foundArgs, foundCommandLine, foundPID)
-    }
-
-    private static func parseProcessInfo(from data: Data) -> ParsedProcessInfo {
-        guard !data.isEmpty,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return ParsedProcessInfo(hasForegroundInfo: false, agyForeground: false, args: nil, commandLine: nil, pid: nil)
+    private static func foregroundAgy(from data: Data) -> [String: Any]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let result = root["result"] as? [String: Any] ?? root
+        let info = result["process_info"] as? [String: Any] ?? result
+        let foreground: [[String: Any]]
+        if let processes = info["foreground_processes"] as? [[String: Any]] {
+            foreground = processes
+        } else if let process = result["foreground_process"] as? [String: Any] {
+            foreground = [process]
+        } else {
+            return nil
         }
 
-        // Primary live Herdr schema: result.process_info.foreground_processes
-        var containers: [[String: Any]] = []
-        if let result = root["result"] as? [String: Any] {
-            if let processInfo = result["process_info"] as? [String: Any] {
-                containers.append(processInfo)
-            }
-            containers.append(result)
+        let agents = foreground.filter {
+            isAgyBinaryName($0["argv0"] as? String) || isAgyBinaryName($0["name"] as? String)
+                || isAgyBinaryName(processArguments($0).first)
         }
-        if let processInfo = root["process_info"] as? [String: Any] {
-            containers.append(processInfo)
-        }
-        containers.append(root)
-
-        for container in containers {
-            if let foregroundList = container["foreground_processes"] as? [[String: Any]] {
-                if let agyProc = foregroundList.first(where: isAgyProcessDict) {
-                    let fields = extractProcessFields(from: agyProc)
-                    return ParsedProcessInfo(
-                        hasForegroundInfo: true,
-                        agyForeground: true,
-                        args: fields.args,
-                        commandLine: fields.commandLine,
-                        pid: fields.pid
-                    )
-                }
-                return ParsedProcessInfo(
-                    hasForegroundInfo: true,
-                    agyForeground: false,
-                    args: nil,
-                    commandLine: nil,
-                    pid: nil
-                )
-            }
-        }
-
-        // Fallback for legacy single-object shapes (e.g. result.foreground_process).
-        var dicts: [[String: Any]] = []
-        if let result = root["result"] as? [String: Any] {
-            for key in ["foreground_process", "process", "process_info", "agent_process"] {
-                if let nested = result[key] as? [String: Any] {
-                    dicts.append(nested)
-                }
-            }
-            dicts.append(result)
-        }
-        dicts.append(root)
-
-        var foundArgs: [String]?
-        var foundCommandLine: String?
-        var foundPID: Int32?
-        var agyForeground = false
-
-        for dict in dicts {
-            if isAgyProcessDict(dict) {
-                agyForeground = true
-            }
-            let fields = extractProcessFields(from: dict)
-            if foundArgs == nil { foundArgs = fields.args }
-            if foundCommandLine == nil { foundCommandLine = fields.commandLine }
-            if foundPID == nil { foundPID = fields.pid }
-        }
-        let hasInfo = foundArgs != nil || foundCommandLine != nil || foundPID != nil
-        return ParsedProcessInfo(
-            hasForegroundInfo: hasInfo,
-            agyForeground: agyForeground,
-            args: foundArgs,
-            commandLine: foundCommandLine,
-            pid: foundPID
-        )
+        return agents.count == 1 ? agents.first : nil
     }
 
     /// Extracts preserved `agy` session flags (`--model`, `--effort`, repeatable `--add-dir`)

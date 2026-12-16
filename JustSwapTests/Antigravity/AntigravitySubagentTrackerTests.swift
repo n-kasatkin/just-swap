@@ -4,6 +4,111 @@ import Testing
 
 @Suite("Antigravity subagent tracker")
 struct AntigravitySubagentTrackerTests {
+    private func link(_ child: String, to parent: String, home: URL) throws {
+        let directory = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(parent)/.system_generated/subagents")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(#"{"conversationId":"\#(child)"}"#.utf8).write(to: directory.appendingPathComponent("\(child).json"))
+    }
+
+    @Test("Resumes the root when Herdr reports a nested subagent and later omits the session ID")
+    func resumesParentAcrossMissingHerdrSession() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let parent = UUID().uuidString
+        let child = UUID().uuidString
+        let nested = UUID().uuidString
+        try link(child, to: parent, home: home)
+        try link(nested, to: child, home: home)
+
+        actor Session {
+            var running = true
+            var reportedID: String
+
+            init(_ id: String) { reportedID = id }
+
+            func dropReportedID() { reportedID = "" }
+
+            func run(_ args: [String], presence: String) -> ProcessResult {
+                var output = "{}"
+                if args == ["agent", "list"] {
+                    let id = reportedID
+                    output = running
+                        ? #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"\#(id)"}}]}}"#
+                        : #"{"result":{"agents":[]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    output = #"{"result":{"process_info":{"foreground_processes":[{"name":"zsh","pid":41},{"argv":["agy"],"pid":42}]}}}"#
+                } else if args.contains("-Fn") {
+                    output = presence
+                } else if args.starts(with: ["pane", "send-keys"]) {
+                    running = false
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+        }
+
+        let session = Session(nested)
+        let presence = "p42\nn\(home.path)/.gemini/antigravity-cli/presence/\(parent).lock\n"
+        let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in await session.run(args, presence: presence) },
+            sleepHandler: { _ in }
+        )
+        let inspection = await restarter.inspectAgyPanes()
+        #expect(inspection.panes.map(\.conversationID) == [parent])
+        await session.dropReportedID()
+        let recovered = await restarter.inspectAgyPanes()
+        #expect(recovered.panes.map(\.conversationID) == [parent])
+        let result = await restarter.resumeAgyPanes(inspection.panes)
+        #expect(result.restartedPanes.map(\.conversationID) == [parent])
+    }
+
+    @Test("A startup conversation argument without a live presence lock cannot confirm the session")
+    func blocksUnconfirmedStartupConversation() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let requested = UUID().uuidString
+        let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in
+                let output: String
+                if args == ["agent", "list"] {
+                    output = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle"}]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    output = #"{"result":{"process_info":{"foreground_processes":[{"argv":["agy","--conversation=\#(requested)"],"pid":42}]}}}"#
+                } else {
+                    output = "p42\nn/tmp/other/.gemini/antigravity-cli/presence/\(requested).lock\n"
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let inspection = await restarter.inspectAgyPanes()
+        #expect(inspection.panes.map(\.conversationID) == [nil])
+    }
+
+    @Test("Conflicting subagent records prevent resuming a guessed conversation")
+    func blocksAmbiguousParentConversation() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let child = UUID().uuidString
+        try link(child, to: UUID().uuidString, home: home)
+        try link(child, to: UUID().uuidString, home: home)
+        let agents = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"\#(child)"}}]}}"#
+        let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in
+                let output = args == ["agent", "list"] ? agents : "{}"
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let result = await restarter.restartAgySessions()
+        #expect(result.blockedPanes.map(\.pane.paneID) == ["p1"])
+        #expect(result.restartedPanes.isEmpty)
+    }
+
     @Test("Detects in-flight subagents with role pairing, active WAL retention, and revival continuation prompt")
     func detectsInFlightSubagentsAndBuildsRevivalPrompt() throws {
         let tempHome = FileManager.default.temporaryDirectory

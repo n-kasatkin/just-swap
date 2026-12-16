@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import JustSwapCore
 
@@ -51,6 +52,16 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
     let onStop: @Sendable () -> Void
     init(onStop: @escaping @Sendable () -> Void) { self.onStop = onStop }
     private var inspection = AntigravityHerdrInspection(available: true, panes: [])
+    private var uncertainExit: String?
+    private var hideLaunch = false
+
+    func setUncertainExit(_ paneID: String) {
+        uncertainExit = paneID
+    }
+
+    func hideLaunchedPanes() {
+        hideLaunch = true
+    }
     private var postResumeConversation: String?
 
     func setPostResumeConversation(_ id: String) {
@@ -163,9 +174,12 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
 
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult {
         stopCalls.append((panes.map(\.paneID), allowInterruptWorking))
-        inspection.panes.removeAll()
+        inspection.panes.removeAll { $0.paneID != uncertainExit }
         onStop()
-        return AntigravityHerdrRestartResult(restartedPanes: panes)
+        return AntigravityHerdrRestartResult(
+            restartedPanes: panes.filter { $0.paneID != uncertainExit },
+            failedPanes: inspection.panes.map { .init(pane: $0, reason: "Exit unconfirmed") }
+        )
     }
 
     func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
@@ -229,7 +243,7 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
         }
 
         inspection.panes.removeAll { existing in restarted.contains { $0.paneID == existing.paneID } }
-        inspection.panes.append(contentsOf: restarted)
+        if !hideLaunch { inspection.panes.append(contentsOf: restarted) }
 
         return AntigravityHerdrRestartResult(
             restartedPanes: restarted,
@@ -247,6 +261,7 @@ private struct CoordinatorHarness {
     let herdr: MockHerdrRestarter
     let vault: AntigravityVault
     let coordinator: AntigravitySwitchCoordinator
+    let clock: OSAllocatedUnfairLock<Date>
 
     init(
         accounts: [String] = ["a@ex.com", "b@ex.com", "c@ex.com"],
@@ -267,6 +282,8 @@ private struct CoordinatorHarness {
             }
         }
         let fixedNow = AntigravityISO8601.parse("2026-12-15T12:00:00Z")!
+        let clock = OSAllocatedUnfairLock(initialState: fixedNow)
+        self.clock = clock
         let vault = AntigravityVault(directory: dir, keychain: keychain, homeDirectory: dir, now: { fixedNow })
 
         for (idx, email) in accounts.enumerated() {
@@ -294,7 +311,7 @@ private struct CoordinatorHarness {
             inFlightSubagents: inFlightSubagents,
             exitGraceAttempts: 5,
             exitGraceInterval: .milliseconds(1),
-            now: { fixedNow }
+            now: { clock.withLock { $0 } }
         )
     }
 
@@ -305,6 +322,112 @@ private struct CoordinatorHarness {
 
 @Suite("Antigravity switch coordinator & policy migration")
 struct AntigravitySwitchCoordinatorTests {
+    @Test func mismatchedLiveAccountLeavesHerdrSessionRunning() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let foreign = try #require(try await h.vault.backupPayload(for: 3))
+        try await h.keychain.write(
+            service: h.vault.liveKeychainService,
+            account: h.vault.liveKeychainAccount,
+            value: foreign.encodedForKeychain()
+        )
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", pid: 42, status: "idle")
+        h.cli.setPIDs([42])
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+
+        let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .failed = outcome else {
+            Issue.record("Expected an account mismatch to block the switch")
+            return
+        }
+        #expect(h.cli.runningAgyPIDs() == [42])
+        #expect(await h.herdr.inspectAgyPanes().panes == [pane])
+        #expect((try await h.vault.loadState()).activeAccountNumber == 1)
+        #expect(await h.coordinator.currentState().pendingSwitch == nil)
+    }
+
+    @Test func lateExitRestoresOriginalConversationWithoutSwitching() async throws {
+        let h = try await CoordinatorHarness(onStop: { $0.setPIDs([42]) })
+        defer { h.cleanup() }
+        let early = AntigravityHerdrPane(paneID: "early", conversationID: "first", pid: 41, status: "idle")
+        let late = AntigravityHerdrPane(paneID: "late", conversationID: "second", pid: 42, status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [early, late]))
+        await h.herdr.setUncertainExit("late")
+        await h.herdr.setPostResumeEmail("a@ex.com")
+        let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .failed = outcome else {
+            Issue.record("Expected an aborted switch")
+            return
+        }
+        let aborted = await h.coordinator.currentState()
+        #expect(aborted.sessions.first { $0.paneID == "early" }?.state == .verified)
+        #expect(aborted.sessions.first { $0.paneID == "late" }?.state == .actionRequired)
+        #expect(aborted.pendingSwitch == nil)
+
+        await h.herdr.setInspection(.init(available: true, panes: [early]))
+        _ = await h.coordinator.requestSwitch(toSlot: 3, source: .manual)
+        let waiting = await h.coordinator.currentState()
+        #expect(waiting.sessions.first { $0.paneID == "late" }?.canResume == false)
+        h.cli.setPIDs([])
+        _ = await h.coordinator.reconcileAndProcessPending()
+        let restored = await h.coordinator.currentState()
+        let session = try #require(restored.sessions.first { $0.paneID == "late" })
+        #expect(session.conversationID == "second")
+        #expect(session.verifiedSlot == 1)
+        #expect(session.state == .verified)
+        #expect((try await h.vault.loadState()).activeAccountNumber == 1)
+        #expect(h.vault.readSwitchHistory().isEmpty)
+    }
+
+    @Test func uncertainExitNeverReplacesLiveSessionOrRestartsAfterDeadline() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let original = AntigravityHerdrPane(paneID: "p1", conversationID: "original", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [original]))
+        await h.herdr.setUncertainExit("p1")
+        _ = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+
+        await h.herdr.setInspection(.init(available: false, error: "Unavailable"))
+        let unavailable = await h.coordinator.resumeSession(id: "herdr:p1")
+        #expect(unavailable.restartedCount == 0)
+        let replacement = AntigravityHerdrPane(paneID: "p1", conversationID: "another", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [replacement]))
+        let blocked = await h.coordinator.resumeSession(id: "herdr:p1")
+        #expect(blocked.restartedCount == 0)
+        #expect(await h.herdr.inspectAgyPanes().panes == [replacement])
+
+        h.clock.withLock { $0.addTimeInterval(120) }
+        await h.herdr.setInspection(.init(available: true))
+        let expired = await h.coordinator.refreshSessionState()
+        let retained = try #require(expired.sessions.first)
+        #expect(retained.conversationID == "original")
+        #expect(retained.canResume)
+        #expect(retained.state == .actionRequired)
+        let recovered = await h.coordinator.resumeSession(id: retained.id)
+        #expect(recovered.restartedPanes.first?.conversationID == "original")
+    }
+
+    @Test func absentConversationAfterLaunchRemainsRecoverable() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.hideLaunchedPanes()
+        let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .switched(let result) = outcome else {
+            Issue.record("Expected a switch with an unverified launch")
+            return
+        }
+        #expect(result.restartedCount == 0)
+        #expect(result.failedPaneIDs == ["p1"])
+        let session = try #require(await h.coordinator.currentState().sessions.first)
+        #expect(session.conversationID == "original")
+        #expect(session.state == .actionRequired)
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        let visible = await h.coordinator.refreshSessionState()
+        #expect(visible.actionRequiredMessage == nil)
+    }
+
     @Test func unexpectedConversationPreservesRecoveryID() async throws {
         let h = try await CoordinatorHarness()
         defer { h.cleanup() }

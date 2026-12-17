@@ -52,6 +52,7 @@ public actor AntigravitySwitchCoordinator {
         var subagents: [AntigravityInFlightSubagent] = []
         var continueInterrupted = false
         var awaitingPrompt: Bool?
+        var capturedAt: Date?
 
         func canRelaunch(in inspection: AntigravityHerdrInspection, runningPIDs: [Int32], unmanagedPIDs: [Int32]) -> Bool {
             inspection.available && inspection.error == nil && unmanagedPIDs.isEmpty
@@ -76,6 +77,40 @@ public actor AntigravitySwitchCoordinator {
         var email: String
     }
 
+    private struct RestoredTimer: Codable, Equatable, Sendable {
+        let root: String
+        let schedule: AntigravitySchedule
+        var due: Date
+        var remaining: Int?
+
+        init?(root: String, schedule: AntigravitySchedule, capturedAt: Date) {
+            self.root = root
+            self.schedule = schedule
+            if let seconds = schedule.durationSeconds {
+                due = schedule.startedAt.addingTimeInterval(TimeInterval(seconds))
+                remaining = 1
+            } else {
+                guard let expression = schedule.cron, let next = AntigravityCron(expression)?.next(after: capturedAt) else { return nil }
+                due = next
+                remaining = schedule.remainingIterations
+            }
+        }
+
+        mutating func advance(after date: Date) -> Bool {
+            if let remaining {
+                guard remaining > 1 else { return false }
+                self.remaining = remaining - 1
+            }
+            guard let expression = schedule.cron, let next = AntigravityCron(expression)?.next(after: date) else { return false }
+            due = next
+            return true
+        }
+    }
+
+    private var timers: [RestoredTimer] = []
+    // A killed CLI may leave a running step behind even after its last local tick.
+    private var adoptedThrough: [String: Int] = [:]
+
     // Before a stop, sessions point to the rollback account. Before Keychain
     // mutation, committingFrom identifies a possibly interrupted transaction.
     private struct Journal: Codable, Sendable, Equatable {
@@ -83,6 +118,8 @@ public actor AntigravitySwitchCoordinator {
         var retry: Retry
         var sessions: [String: RetainedFailure]
         var committingFrom: Account?
+        var timers: [RestoredTimer]?
+        var adoptedThrough: [String: Int]?
     }
 
     private var switchRetry = Retry()
@@ -193,9 +230,10 @@ public actor AntigravitySwitchCoordinator {
     private func checkpoint() -> Bool {
         guard !needsJournalLoad else { return false }
         let journal = Journal(intent: pendingSwitch, retry: switchRetry,
-                              sessions: failedResumeByPaneID, committingFrom: committingFrom)
+                              sessions: failedResumeByPaneID, committingFrom: committingFrom,
+                              timers: timers, adoptedThrough: adoptedThrough)
         do {
-            if pendingSwitch == nil && journal.sessions.isEmpty {
+            if pendingSwitch == nil && journal.sessions.isEmpty && timers.isEmpty && adoptedThrough.isEmpty {
                 if savedJournal != nil && FileManager.default.fileExists(atPath: vault.switchJournalURL.path) {
                     try FileManager.default.removeItem(at: vault.switchJournalURL)
                 }
@@ -248,6 +286,8 @@ public actor AntigravitySwitchCoordinator {
                 pendingSwitch = journal.intent
                 switchRetry = journal.intent == nil ? Retry() : journal.retry
                 revalidateOnRestart = pendingSwitch?.source.isAutomatic == true
+                timers = journal.timers ?? []
+                adoptedThrough = journal.adoptedThrough ?? [:]
                 failedResumeByPaneID = journal.sessions
                 needsJournalLoad = false
                 journalError = nil
@@ -298,6 +338,8 @@ public actor AntigravitySwitchCoordinator {
             isEvaluatingPending = false
         }
         try await vault.purgeAll()
+        timers.removeAll()
+        adoptedThrough.removeAll()
         pendingSwitch = nil
         failedResumeByPaneID.removeAll()
         savedJournal = nil
@@ -632,7 +674,7 @@ public actor AntigravitySwitchCoordinator {
         }
         let inspection = await herdrRestarter.inspectAgyPanes()
         guard inspection.available, inspection.error == nil,
-              let paneToResume = inspection.panes.first(where: { $0.paneID == paneID }) else {
+              var paneToResume = inspection.panes.first(where: { $0.paneID == paneID }) else {
             let msg = "Herdr session \(paneID) is no longer available to resume"
             await vault.appendLog(level: "WARNING", message: msg)
             _ = await refreshSessionState()
@@ -649,7 +691,10 @@ public actor AntigravitySwitchCoordinator {
             )
         }
 
-        if let reason = await backgroundWorkBlockReason([paneToResume]) {
+        let work = await herdrRestarter.backgroundWork(in: paneToResume)
+        if !work.schedules.isEmpty { paneToResume.schedules = work.schedules }
+        let subagents = paneToResume.conversationID.map(inFlightSubagentsProvider) ?? []
+        if let reason = work.blockReason ?? (subagents.isEmpty ? nil : "Waiting for active subagents to finish") {
             return .init(blockedPanes: [.init(pane: paneToResume, reason: reason)], warnings: [reason])
         }
 
@@ -669,7 +714,7 @@ public actor AntigravitySwitchCoordinator {
         }
         failedResumeByPaneID[paneID] = RetainedFailure(
             pane: paneToResume, targetSlot: activeAccount.number, targetEmail: activeAccount.email,
-            reason: "Resuming Herdr pane \(paneID)"
+            reason: "Resuming Herdr pane \(paneID)", continueInterrupted: true, capturedAt: now()
         )
         guard checkpoint() else {
             failedResumeByPaneID.removeValue(forKey: paneID)
@@ -682,8 +727,7 @@ public actor AntigravitySwitchCoordinator {
             $0.paneID == paneID || ($0.conversationID != nil && $0.conversationID == paneToResume.conversationID)
         }) {
             let activePaneID = resumedPane.paneID
-            failedResumeByPaneID.removeValue(forKey: paneID)
-            failedResumeByPaneID.removeValue(forKey: activePaneID)
+            _ = await finishResume(resumedPane, originalID: paneID)
             if postByID[activePaneID]?.conversationID == paneToResume.conversationID,
                paneMatchesTargetAccount(postByID[activePaneID], targetEmail: activeAccount.email, accounts: vaultState.accounts) {
                 await vault.appendLog(
@@ -705,7 +749,7 @@ public actor AntigravitySwitchCoordinator {
                 pane: failure.pane,
                 targetSlot: activeAccount.number,
                 targetEmail: activeAccount.email,
-                reason: failure.reason
+                reason: failure.reason, continueInterrupted: true, capturedAt: now()
             )
             failedResumeByPaneID[recoveryID]?.retry.schedule(after: now())
             await vault.appendLog(level: "WARNING", message: failure.reason)
@@ -921,7 +965,21 @@ public actor AntigravitySwitchCoordinator {
                 return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
             }
 
-            let workReason = await backgroundWorkBlockReason(herdr.panes)
+            var panes = herdr.panes
+            var workReason: String?
+            for index in panes.indices {
+                let work = await herdrRestarter.backgroundWork(in: panes[index])
+                if let reason = work.blockReason {
+                    workReason = reason
+                    break
+                }
+                if !work.schedules.isEmpty { panes[index].schedules = work.schedules }
+                if !pending.emergencyQuotaInterrupt, let id = panes[index].conversationID,
+                   !inFlightSubagentsProvider(id).isEmpty {
+                    workReason = "Waiting for active subagents to finish"
+                    break
+                }
+            }
             guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
             if let reason = workReason {
                 if pending.emergencyQuotaInterrupt { quotaPanes = herdr.panes }
@@ -939,19 +997,9 @@ public actor AntigravitySwitchCoordinator {
                 pending: pending,
                 settings: settings,
                 vaultState: vaultState,
-                herdrPanesToResume: herdr.panes
+                herdrPanesToResume: panes
             )
         }
-    }
-
-    private func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) async -> String? {
-        if let reason = await herdrRestarter.backgroundWorkBlockReason(panes) { return reason }
-        for pane in panes {
-            if let id = pane.conversationID, !inFlightSubagentsProvider(id).isEmpty {
-                return "Waiting for active subagents to finish"
-            }
-        }
-        return nil
     }
 
     private func scheduleRetry(_ reason: String) {
@@ -1047,7 +1095,8 @@ public actor AntigravitySwitchCoordinator {
                     pane: pane, targetSlot: source.slot, targetEmail: source.email,
                     reason: "Waiting for agy to exit before restoring Herdr pane \(pane.paneID)",
                     waitForExitUntil: now().addingTimeInterval(90),
-                    continueInterrupted: true
+                    subagents: pending.emergencyQuotaInterrupt ? (pane.conversationID.map(inFlightSubagentsProvider) ?? []) : [],
+                    continueInterrupted: true, capturedAt: now()
                 )
             }
             guard checkpoint(), !Task.isCancelled else {
@@ -1208,6 +1257,23 @@ public actor AntigravitySwitchCoordinator {
 
     private func finishResume(_ pane: AntigravityHerdrPane, originalID: String) async -> String? {
         guard var recovery = failedResumeByPaneID[originalID] else { return nil }
+        var prompt = AntigravitySubagentTracker.buildContinuationPrompt(inFlightSubagents: recovery.subagents)
+        if let root = recovery.pane.conversationID, let schedules = recovery.pane.schedules {
+            let previous = adoptedThrough
+            for schedule in schedules {
+                guard let timer = RestoredTimer(root: root, schedule: schedule, capturedAt: recovery.capturedAt ?? now()) else {
+                    // Delegate cron dialects the local clock cannot evaluate to agy's own scheduler.
+                    prompt += "\nUse manage_task to check for task \(schedule.conversationID)/task-\(schedule.step)."
+                    prompt += " If absent, restore it with schedule using the original prompt, cron \(schedule.cron ?? "")"
+                    if let count = schedule.remainingIterations { prompt += " and \(count) remaining iterations" }
+                    prompt += ". Verify it is running."
+                    continue
+                }
+                guard schedule.step > (previous[schedule.conversationID] ?? -1) else { continue }
+                timers.append(timer)
+                adoptedThrough[schedule.conversationID] = max(adoptedThrough[schedule.conversationID] ?? -1, schedule.step)
+            }
+        }
         guard recovery.continueInterrupted else {
             failedResumeByPaneID.removeValue(forKey: originalID)
             checkpoint()
@@ -1241,18 +1307,64 @@ public actor AntigravitySwitchCoordinator {
             return journalError
         }
         do {
-            try await herdrRestarter.submitPrompt(
-                paneID: pane.paneID,
-                text: AntigravitySubagentTracker.buildContinuationPrompt(inFlightSubagents: recovery.subagents)
-            )
+            try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prompt)
             await vault.appendLog(level: "INFO", message: "Sent auto-continue to Herdr pane \(pane.paneID)")
             return nil
-        } catch HerdrPromptError.blocked {
+        } catch HerdrPromptError.blocked, AntigravityError.cliNotFound {
             return retryWhenReady()
         } catch {
             let warning = "Auto-continue failed in Herdr pane \(pane.paneID): \(error.localizedDescription)"
             await vault.appendLog(level: "WARNING", message: warning)
             return warning
+        }
+    }
+
+    /// Deliver only in the original conversation, after Continue. A native replacement
+    /// owns its future triggers, including when the user has already cancelled it.
+    public func deliverDueTimers() async {
+        guard !isEvaluatingPending, !needsJournalLoad, journalError == nil, !purging,
+              timers.contains(where: { $0.due <= now() }) else { return }
+        isEvaluatingPending = true
+        defer { isEvaluatingPending = false }
+        guard let state = try? await vault.loadState(),
+              let active = state.accounts.first(where: { $0.number == state.activeAccountNumber }),
+              await liveAccountMatches(slot: active.number, email: active.email) else { return }
+        let inspection = await herdrRestarter.inspectAgyPanes()
+        guard inspection.available, inspection.error == nil else { return }
+
+        for index in timers.indices where timers[index].due <= now() {
+            let timer = timers[index]
+            guard !failedResumeByPaneID.values.contains(where: { $0.pane.conversationID == timer.root }) else { continue }
+            let panes = inspection.panes.filter { $0.conversationID == timer.root }
+            guard panes.count == 1, let pane = panes.first, pane.isVerifiedIdle,
+                  paneMatchesTargetAccount(pane, targetEmail: active.email, accounts: state.accounts),
+                  let replaced = try? await herdrRestarter.hasReplacement(for: timer.schedule),
+                  !Task.isCancelled else { continue }
+            // Persist first. A transport timeout cannot tell us whether Herdr accepted the prompt.
+            let previous = timers
+            // A long turn can outlast the interval. Give other due timers the next idle turn.
+            var next = timers.remove(at: index)
+            if !replaced && next.advance(after: now()) { timers.append(next) }
+            guard checkpoint() else {
+                timers = previous
+                return
+            }
+            guard !replaced else { return }
+            do {
+                let destination = timer.schedule.conversationID
+                let prefix = destination == timer.root ? "Scheduled task" :
+                    "Forward the following scheduled task to subagent \(destination) via send_message. Do not execute it in this conversation."
+                try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prefix + "\n" + timer.schedule.prompt)
+            } catch HerdrPromptError.blocked, AntigravityError.cliNotFound {
+                timers = previous
+                timers.remove(at: index)
+                timers.append(timer)
+                checkpoint()
+            } catch {
+                await vault.appendLog(level: "WARNING", message: "Could not confirm scheduled delivery in Herdr pane \(pane.paneID)")
+            }
+            // Reinspect before the next delivery. The agent can be busy now.
+            return
         }
     }
 

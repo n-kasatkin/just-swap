@@ -10,7 +10,7 @@ func createConversationDatabase(_ id: String, home: URL) throws {
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
     try #require(sqlite3_open(directory.appendingPathComponent("\(id).db").path, &db) == SQLITE_OK)
-    let sql = "CREATE TABLE steps(status INTEGER, task_details BLOB)"
+    let sql = "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, task_details BLOB, step_payload BLOB)"
     try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
 }
 
@@ -57,7 +57,7 @@ struct AntigravityHerdrRestarterTests {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         try #require(sqlite3_open(cli.appendingPathComponent("conversations/\(nested).db").path, &db) == SQLITE_OK)
-        let sql = "PRAGMA journal_mode=WAL; INSERT INTO steps VALUES (1,NULL),(6,X'01'),(2,X'02')"
+        let sql = "PRAGMA journal_mode=WAL; INSERT INTO steps(status, task_details) VALUES (1,NULL),(6,X'01'),(2,X'02')"
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
         let restarter = AntigravityHerdrRestarter(homeDirectory: home)
         let panes = [AntigravityHerdrPane(paneID: "p1", conversationID: parent)]

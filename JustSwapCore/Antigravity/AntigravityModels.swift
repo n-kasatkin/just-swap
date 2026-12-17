@@ -359,7 +359,7 @@ public enum AntigravityLiveProcessPolicy: Codable, Sendable, Equatable, Hashable
     public var summary: String {
         switch self {
         case .smartSwitch:
-            return "Switch between turns. Wait for timers, scheduled tasks, background commands and subagents to finish."
+            return "Switch between turns or immediately at the quota limit. Keep timers and schedules running in Just Swap."
         case .newSessionsOnly:
             return "Change the launch default without restarting existing terminals. When Keychain identity is shared with running agy sessions, wait until they close."
         case .waitUntilClosed:

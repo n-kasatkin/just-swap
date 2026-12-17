@@ -183,6 +183,7 @@ final class AntigravityAppModel {
                     model.watchdogTask = nil
                 }
             }
+            await model.coordinator.deliverDueTimers()
         }
         schedule(every: 1, tolerance: 0.5) { model in
             model.checkWatchedFiles()

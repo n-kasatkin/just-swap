@@ -1045,6 +1045,7 @@ public actor AntigravityAutoSwitchEngine {
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
             source: .automatic(trigger: trigger),
+            emergencyQuotaInterrupt: activeExhausted,
             reselect: reselect
         )
         switch outcome {

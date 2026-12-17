@@ -237,7 +237,7 @@ struct AntigravityRunningSessionsCard: View {
             if model.antigravitySettings.warnMigrationNoticePending {
                 HStack(alignment: .top, spacing: Theme.gap) {
                     Image(systemName: "info.circle").font(Theme.font(11)).foregroundStyle(Theme.accentInk)
-                    Text("Legacy 'Warn only' moved to Smart switch so active turns finish before switching.")
+                    Text("Legacy 'Warn only' moved to Smart switch. At the quota limit, interrupted turns resume on the new account.")
                         .font(Theme.font(10))
                         .foregroundStyle(Theme.secondary)
                         .fixedSize(horizontal: false, vertical: true)

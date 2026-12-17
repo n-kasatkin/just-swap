@@ -61,8 +61,18 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
         backgroundWork = running
     }
 
-    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) -> String? {
-        backgroundWork ? "Scheduled task running" : nil
+    private var schedules: [AntigravitySchedule] = []
+
+    func setSchedules(_ tasks: [AntigravitySchedule]) {
+        schedules = tasks
+    }
+
+    func backgroundWork(in pane: AntigravityHerdrPane) -> (schedules: [AntigravitySchedule], blockReason: String?) {
+        (schedules, backgroundWork ? "Command running" : nil)
+    }
+
+    func hasReplacement(for schedule: AntigravitySchedule) -> Bool {
+        schedules.contains { $0.step > schedule.step && $0.prompt == schedule.prompt }
     }
 
     func setUncertainExit(_ paneID: String) {
@@ -339,6 +349,90 @@ private struct CoordinatorHarness {
 
 @Suite("Antigravity switch coordinator & policy migration")
 struct AntigravitySwitchCoordinatorTests {
+    @Test func quotaSwitchRestoresTimerAndRemainingCronTicksAcrossRestart() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let start = h.clock.withLock { $0 }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "working")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.herdr.setSchedules([
+            .init(conversationID: "work", step: 10, startedAt: start.addingTimeInterval(-90),
+                  cron: nil, durationSeconds: 100, remainingIterations: nil, prompt: "Check download"),
+            .init(conversationID: "work", step: 20, startedAt: start,
+                  cron: "* * * * *", durationSeconds: nil, remainingIterations: 2, prompt: "Check build")
+        ])
+        await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "at-limit"), emergencyQuotaInterrupt: true)
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
+        let restored = h.freshCoordinator()
+        await restored.reconcileOnStartup(automaticEnabled: false)
+        h.clock.withLock { $0.addTimeInterval(9) }
+        await restored.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+        h.clock.withLock { $0.addTimeInterval(1) }
+        await restored.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().last?.text.hasSuffix("Check download") == true)
+        for offset in [60, 120, 180] {
+            h.clock.withLock { $0 = start.addingTimeInterval(Double(offset)) }
+            await restored.deliverDueTimers()
+        }
+        await h.herdr.setPostResumeEmail("c@ex.com")
+        await restored.requestSwitch(toSlot: 3, source: .manual)
+        h.clock.withLock { $0.addTimeInterval(60) }
+        await restored.deliverDueTimers()
+        let prompts = await h.herdr.recordedSubmittedPrompts()
+        #expect(prompts.count == 5)
+        #expect(prompts.last?.text == "Continue")
+        #expect(prompts.dropLast().suffix(2).allSatisfy { $0.paneID == "p1" && $0.text.hasSuffix("Check build") })
+    }
+
+    @Test func longTurnDoesNotStarveOtherDueTimers() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let start = h.clock.withLock { $0 }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.herdr.setSchedules([
+            .init(conversationID: "work", step: 10, startedAt: start, cron: "* * * * *",
+                  durationSeconds: nil, remainingIterations: nil, prompt: "Check queue"),
+            .init(conversationID: "work", step: 20, startedAt: start, cron: nil,
+                  durationSeconds: 75, remainingIterations: nil, prompt: "Check download")
+        ])
+        await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        h.clock.withLock { $0.addTimeInterval(60) }
+        await h.coordinator.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().last?.text.hasSuffix("Check queue") == true)
+        h.clock.withLock { $0.addTimeInterval(65) }
+        await h.coordinator.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().last?.text.hasSuffix("Check download") == true)
+    }
+
+    @Test func restoredTimerNeverTargetsReusedPaneOrDuplicatesNativeReplacement() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        var pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle")
+        let start = h.clock.withLock { $0 }
+        func timer(_ step: Int) -> AntigravitySchedule {
+            .init(conversationID: "work", step: step, startedAt: start, cron: nil,
+                  durationSeconds: 60, remainingIterations: nil, prompt: "Check download")
+        }
+        await h.herdr.setSchedules([timer(10)])
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        h.clock.withLock { $0.addTimeInterval(60) }
+        pane.accountEmail = "b@ex.com"
+        pane.conversationID = "another"
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.coordinator.deliverDueTimers()
+        pane.conversationID = "work"
+        await h.herdr.setSchedules([timer(11)])
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.coordinator.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
     @Test func addedAccountWaitsForBackgroundWorkAndContinuesAfterSwitch() async throws {
         let h = try await CoordinatorHarness(accounts: ["a@ex.com"])
         defer { h.cleanup() }

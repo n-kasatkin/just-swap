@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import SQLite3
 
 // MARK: - Types & Protocol
 
@@ -21,6 +20,7 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var extraArgs: [String]
     public var workspaceID: String?
     public var tabLabel: String?
+    var schedules: [AntigravitySchedule]?
 
     public init(
         paneID: String,
@@ -140,7 +140,8 @@ public struct AntigravityHerdrRestartResult: Sendable, Equatable {
 
 public protocol AntigravityHerdrRestarting: Sendable {
     func inspectAgyPanes() async -> AntigravityHerdrInspection
-    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) async -> String?
+    func backgroundWork(in pane: AntigravityHerdrPane) async -> (schedules: [AntigravitySchedule], blockReason: String?)
+    func hasReplacement(for schedule: AntigravitySchedule) async throws -> Bool
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult
@@ -296,54 +297,59 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
     }
 
-    public func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) -> String? {
+    public func backgroundWork(in pane: AntigravityHerdrPane) -> (schedules: [AntigravitySchedule], blockReason: String?) {
+        let unverifiable = "Cannot verify background tasks in Herdr pane \(pane.paneID)"
+        guard let root = pane.conversationID else { return ([], unverifiable) }
+        var pending = [root]
         var checked = Set<String>()
-        for pane in panes {
-            let unverifiable = "Cannot verify background tasks in Herdr pane \(pane.paneID)"
-            guard let root = pane.conversationID else { return unverifiable }
-            var pending = [root]
-            while let id = pending.popLast() {
-                guard id.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { return unverifiable }
-                guard checked.insert(id).inserted else { continue }
-                do {
-                    if try hasBackgroundWork(in: id) {
-                        return "Waiting for background tasks to finish in Herdr pane \(pane.paneID)"
-                    }
-                    let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
-                    for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasSuffix(".json") {
-                        pending.append(String(name.dropLast(5)))
-                    }
-                } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
-                    // Conversations without subagents have no subagents directory.
-                    continue
-                } catch {
-                    return unverifiable
+        var schedules: [AntigravitySchedule] = []
+        var hasOtherWork = false
+        while let id = pending.popLast() {
+            guard id.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { return ([], unverifiable) }
+            guard checked.insert(id).inserted else { continue }
+            do {
+                let work = try AntigravitySchedule.inspect(cliDirectory: cliDirectory, conversationID: id)
+                schedules += work.schedules
+                hasOtherWork = hasOtherWork || work.hasOtherWork
+                let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
+                for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasSuffix(".json") {
+                    pending.append(String(name.dropLast(5)))
                 }
+            } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+                // Conversations without subagents have no subagents directory.
+                continue
+            } catch {
+                return ([], unverifiable)
+            }
+        }
+        let reason = hasOtherWork ? "Waiting for background commands in Herdr pane \(pane.paneID)" : nil
+        return (schedules, reason)
+    }
+
+    public func hasReplacement(for schedule: AntigravitySchedule) throws -> Bool {
+        try AntigravitySchedule.hasReplacement(for: schedule, cliDirectory: cliDirectory)
+    }
+
+    // Only interrupt timers already saved by the coordinator. A tick during preflight
+    // changes the remaining count and requires a fresh snapshot.
+    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane], beforeStop: Bool = false) -> String? {
+        for pane in panes {
+            let work = backgroundWork(in: pane)
+            if let reason = work.blockReason { return reason }
+            let saved = pane.schedules ?? []
+            // New conversation messages change the replacement watermark, not the timer.
+            let unchanged = work.schedules.allSatisfy { task in
+                saved.contains {
+                    $0.conversationID == task.conversationID && $0.step == task.step
+                        && $0.remainingIterations == task.remainingIterations && $0.startedAt == task.startedAt
+                        && $0.cron == task.cron && $0.durationSeconds == task.durationSeconds && $0.prompt == task.prompt
+                }
+            }
+            if !unchanged || (beforeStop && saved.count != work.schedules.count) {
+                return "Schedule changed in Herdr pane \(pane.paneID)"
             }
         }
         return nil
-    }
-
-    private func hasBackgroundWork(in id: String) throws -> Bool {
-        let path = "\(cliDirectory.path)/conversations/\(id).db"
-        var db: OpaquePointer?
-        defer { sqlite3_close(db) }
-        // A normal read-only connection includes committed changes still in the WAL.
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            throw CocoaError(.fileReadUnknown)
-        }
-        // Finished (3) and cancelled (6) tasks no longer need the process.
-        let sql = "SELECT 1 FROM steps WHERE task_details IS NOT NULL AND (status IS NULL OR status NOT IN (3,6)) LIMIT 1"
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw CocoaError(.fileReadUnknown)
-        }
-        switch sqlite3_step(statement) {
-        case SQLITE_ROW: return true
-        case SQLITE_DONE: return false
-        default: throw CocoaError(.fileReadUnknown)
-        }
     }
 
     /// Resumes only verified-idle panes that carry an exact conversation ID.
@@ -496,7 +502,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         // Check the other panes before interrupting the first, then recheck each just before sending.
-        if requireAll, let reason = backgroundWorkBlockReason(Array(candidates.dropFirst())) {
+        if requireAll, let reason = backgroundWorkBlockReason(Array(candidates.dropFirst()), beforeStop: true) {
             return AntigravityHerdrRestartResult(
                 blockedPanes: candidates.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
                 warnings: [reason]
@@ -505,7 +511,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
         var eligible: [AntigravityHerdrPane] = []
         for pane in candidates {
-            if let reason = backgroundWorkBlockReason([pane]) {
+            if let reason = backgroundWorkBlockReason([pane], beforeStop: true) {
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 if requireAll { break }

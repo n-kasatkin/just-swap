@@ -143,14 +143,14 @@ public struct AntigravitySubagentTracker: Sendable {
         }
     }
 
-    /// Builds a concise prompt injected into a resumed parent session after an automatic quota switch.
+    /// Older recovery journals may contain subagents interrupted by a quota switch.
     public static func buildContinuationPrompt(inFlightSubagents: [AntigravityInFlightSubagent]) -> String {
         if inFlightSubagents.isEmpty {
-            return "The active Antigravity account hit its quota limit and was automatically switched to a new account. Continue the interrupted task from where you left off without repeating completed work."
+            return "Continue"
         }
 
         var lines: [String] = [
-            "The active Antigravity account hit its quota limit and was automatically switched to a new account. The following subagents were in flight when the switch interrupted them:"
+            "Continue. The following subagents were in flight when the switch interrupted them."
         ]
 
         for subagent in inFlightSubagents {

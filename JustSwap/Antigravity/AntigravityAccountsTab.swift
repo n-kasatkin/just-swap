@@ -171,7 +171,7 @@ struct AntigravitySessionsCard: View {
                 if let pending = state.pendingSwitch {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: Theme.gap) {
-                            Text("Switching to \(shortLabel(for: pending)) after current turn")
+                            Text("Switching to \(shortLabel(for: pending)) when ready")
                                 .font(Theme.font(11, .medium))
                                 .foregroundStyle(Theme.primary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -246,6 +246,10 @@ struct AntigravityAccountRowView: View {
     var body: some View {
         let health = row.health(for: model.antigravitySettings.pool)
         let status = health.label { Format.clock($0) }
+        let active = model.isActive(row)
+        let inHerdr = active && !model.herdrSessions.isEmpty
+        let role = [row.active ? "Launch default" : nil, inHerdr ? "Active in Herdr" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
         let usage = row.displayUsage
         let gFiveCell = usage?.gemini.fiveHour?.asWindowCell ?? SlotSummary.WindowCell(nil, pct: nil)
         let gSevenCell = usage?.gemini.weekly?.asWindowCell ?? SlotSummary.WindowCell(nil, pct: nil)
@@ -257,7 +261,7 @@ struct AntigravityAccountRowView: View {
         VStack(alignment: .leading, spacing: Theme.gap) {
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    SlotTile(number: row.number, active: row.active, size: 20, surface: rowSurface)
+                    SlotTile(number: row.number, active: active, size: 20, surface: rowSurface)
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text(row.shortName)
@@ -281,6 +285,9 @@ struct AntigravityAccountRowView: View {
                             if !isVerifying {
                                 freshness(isProbing: isProbing).fixedSize()
                             }
+                        }
+                        if active != row.active {
+                            Text(role).font(Theme.font(10)).foregroundStyle(Theme.secondary)
                         }
                         thirdPartyCompactReadout(usage: usage, fiveLine: fiveLine, sevenLine: sevenLine)
                     }
@@ -308,7 +315,7 @@ struct AntigravityAccountRowView: View {
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.controlRadius))
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(row.shortName), \(row.active ? "active, " : "")\(status)")
+                .accessibilityLabel("\(row.shortName), \(role.isEmpty ? "" : role + ", ")\(status)")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityHint(expanded ? "Hides the details" : "Shows the details and actions")
                 .accessibilityAction { expanded.toggle() }
@@ -631,9 +638,6 @@ struct AntigravityAccountActions: View {
     var body: some View {
         let busy = model.busySlots.contains(row.number) || model.listBusy
         let isProbing = model.probingSlots.contains(row.number)
-        let needsAgySync = row.active && model.coordinatorState.sessions.contains(where: {
-            $0.managedByHerdr && $0.verifiedEmail?.lowercased() != row.email.lowercased()
-        })
 
         VStack(alignment: .leading, spacing: 6) {
             FieldLine(label: "Alias") {
@@ -665,7 +669,7 @@ struct AntigravityAccountActions: View {
                     ChipButton(title: "Switch to", icon: "arrow.left.arrow.right") {
                         Task { await model.switchTo(slot: row.number) }
                     }
-                } else if needsAgySync {
+                } else if model.needsAgySync(row) {
                     ChipButton(title: "Sync to agy", icon: "arrow.triangle.2.circlepath") {
                         Task { await model.switchTo(slot: row.number) }
                     }

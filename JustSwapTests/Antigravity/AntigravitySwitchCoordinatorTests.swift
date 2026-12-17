@@ -55,6 +55,16 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
     private var uncertainExit: String?
     private var hideLaunch = false
 
+    private var backgroundWork = false
+
+    func setBackgroundWork(_ running: Bool) {
+        backgroundWork = running
+    }
+
+    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) -> String? {
+        backgroundWork ? "Scheduled task running" : nil
+    }
+
     func setUncertainExit(_ paneID: String) {
         uncertainExit = paneID
     }
@@ -329,6 +339,33 @@ private struct CoordinatorHarness {
 
 @Suite("Antigravity switch coordinator & policy migration")
 struct AntigravitySwitchCoordinatorTests {
+    @Test func addedAccountWaitsForBackgroundWorkAndContinuesAfterSwitch() async throws {
+        let h = try await CoordinatorHarness(accounts: ["a@ex.com"])
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle", accountEmail: "a@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setBackgroundWork(true)
+        let next = AntigravityCredentialPayload(
+            token: .init(accessToken: "new", refreshToken: "new"), idTokenEmail: "b@ex.com"
+        )
+        let captured = try await h.vault.captureLoggedInAccount(restorePrevious: true) {
+            try await h.keychain.write(
+                service: h.vault.liveKeychainService, account: h.vault.liveKeychainAccount, value: next.encodedForKeychain()
+            )
+        }
+        await h.coordinator.requestSwitch(toSlot: captured.number, source: .manual, expectedEmail: captured.email)
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "a@ex.com")
+        #expect(await h.herdr.inspectAgyPanes().panes == [pane])
+        #expect(await h.coordinator.currentState().pendingSwitch?.targetEmail == "b@ex.com")
+
+        await h.herdr.setBackgroundWork(false)
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.coordinator.reconcileAndProcessPending()
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
+        #expect(await h.coordinator.currentState().sessions.first?.verifiedSlot == captured.number)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
     @Test func pendingManualSwitchSurvivesRestartUntilIdle() async throws {
         let h = try await CoordinatorHarness()
         defer { h.cleanup() }
@@ -605,9 +642,19 @@ struct AntigravitySwitchCoordinatorTests {
         let session = try #require(await h.coordinator.currentState().sessions.first)
         #expect(session.conversationID == "original")
         #expect(session.state == .actionRequired)
-        await h.herdr.setInspection(.init(available: true, panes: [pane]))
-        let visible = await h.coordinator.refreshSessionState()
-        #expect(visible.actionRequiredMessage == nil)
+        let restarted = h.freshCoordinator()
+        var visible = pane
+        visible.accountEmail = "b@ex.com"
+        visible.hasPendingInput = true
+        await h.herdr.setInspection(.init(available: true, panes: [visible]))
+        h.clock.withLock { $0.addTimeInterval(10) }
+        await restarted.reconcileOnStartup()
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+        visible.hasPendingInput = false
+        await h.herdr.setInspection(.init(available: true, panes: [visible]))
+        await restarted.refreshSessionState()
+        #expect(await h.freshCoordinator().reconcileOnStartup().actionRequiredMessage == nil)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
     }
 
     @Test func unexpectedConversationPreservesRecoveryID() async throws {
@@ -717,6 +764,14 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(await h.herdr.recordedResumePaneIDs() == [["w1:p1"]])
         #expect(h.vault.readSwitchHistory().first?.warnings.isEmpty == false)
 
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+        var verified = try #require(await h.herdr.inspectAgyPanes().panes.first)
+        verified.accountEmail = "b@ex.com"
+        await h.herdr.setInspection(.init(available: true, panes: [verified]))
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await h.coordinator.reconcileAndProcessPending()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+
         // 4. Verified idle with verified post-resume account email -> reports fullyVerified and switches once.
         await h.herdr.setPostResumeEmail("c@ex.com")
         let verifiedOutcome = await h.coordinator.requestSwitch(toSlot: 3, source: .automatic(trigger: "proactive"))
@@ -809,6 +864,24 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(await h.herdr.recordedResumePaneIDs().isEmpty)
     }
 
+    @Test func reusedPaneWithoutIdentityLosesVerifiedAccountAfterSwitch() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        var pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        try #require(await h.coordinator.currentState().sessions.first?.verifiedSlot == 2)
+
+        pane.conversationID = "replacement"
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        let refreshed = await h.coordinator.refreshSessionState()
+        let session = try #require(refreshed.sessions.first)
+        #expect(session.verifiedSlot == nil)
+        #expect(session.verifiedEmail == nil)
+        #expect(session.state == .unverified)
+    }
+
     @Test("Post-resume verification never falls back to pre-restart email and unmapped email omits slot #0")
     func postResumeDoesNotFallbackAndUnmappedEmailOmitsZeroSlot() async throws {
         let h = try await CoordinatorHarness()
@@ -850,21 +923,16 @@ struct AntigravitySwitchCoordinatorTests {
             Issue.record("Expected unverified switch result, got \(outcome)")
         }
 
-        // Same for manual resumeSession when post-restart inspection has nil accountEmail.
-        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
-            AntigravityHerdrPane(
-                paneID: "w1:p1",
-                conversationID: "conv-1",
-                pid: 4004,
-                status: "idle",
-                accountEmail: "b@ex.com"
-            )
-        ]))
-        await h.herdr.setPostResumeEmail(nil)
-        _ = await h.coordinator.resumeSession(id: "herdr:w1:p1")
         let afterResume = await h.coordinator.currentState()
         #expect(afterResume.sessions.first?.state == .unverified)
         #expect(afterResume.sessions.first?.verifiedSlot == nil)
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // A new selection supersedes the pending prompt, not the conversation.
+        await h.herdr.setPostResumeEmail("c@ex.com")
+        await h.coordinator.requestSwitch(toSlot: 3, source: .manual)
+        #expect(await h.coordinator.currentState().sessions.first?.verifiedSlot == 3)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
     }
 
     @Test("Concurrent reconcile and resume during in-flight commit never trigger a second switch or restart")
@@ -980,7 +1048,7 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(await h.herdr.recordedStopCalls().isEmpty)
         #expect((try await h.vault.loadState()).activeAccountNumber == 1)
 
-        // Once subagents finish, reconcile proceeds cleanly with no auto-continue prompt.
+        // Once subagents finish, the original conversation continues.
         box.set([])
         let committed = await h.coordinator.reconcileAndProcessPending()
         if case .switched(let res) = committed {
@@ -989,19 +1057,12 @@ struct AntigravitySwitchCoordinatorTests {
         } else {
             Issue.record("Expected switch after subagents finished, got \(String(describing: committed))")
         }
-        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
     }
 
     @Test("Emergency quota interrupt stops working pane, grace-waits PID exit, preserves flags, and auto-continues once")
     func emergencyQuotaInterruptStopsWorkingPaneGraceWaitsAndAutoContinuesOnce() async throws {
-        let subagent = AntigravityInFlightSubagent(
-            conversationID: "sub-revive-42",
-            role: "Codebase Researcher",
-            transcriptPath: "/tmp/sub-revive-42/transcript.jsonl",
-            workspacePaths: ["/tmp/work"]
-        )
         let h = try await CoordinatorHarness(
-            inFlightSubagents: { convID in convID == "conv-work" ? [subagent] : [] },
             onStop: { cli in
                 // Simulate agy PID taking 2 grace polls to exit after stopAgyPanes returns.
                 cli.setPIDs([7007], clearAfterPolls: 2)
@@ -1051,10 +1112,9 @@ struct AntigravitySwitchCoordinatorTests {
         let prompts = await h.herdr.recordedSubmittedPrompts()
         #expect(prompts.count == 1)
         #expect(prompts[0].paneID == "w1:p2")
-        #expect(prompts[0].text.contains("sub-revive-42"))
-        #expect(prompts[0].text.contains("/tmp/sub-revive-42/transcript.jsonl"))
+        #expect(prompts[0].text == "Continue")
 
-        // A normal proactive idle switch must never send an auto-continue prompt.
+        // A normal proactive idle switch also sends a single continuation.
         await h.herdr.setPostResumeEmail("c@ex.com")
         await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
             AntigravityHerdrPane(paneID: "w1:p2", conversationID: "conv-idle", pid: 7008, status: "idle")
@@ -1066,6 +1126,6 @@ struct AntigravitySwitchCoordinatorTests {
         } else {
             Issue.record("Expected normal idle switch to succeed, got \(normalOutcome)")
         }
-        #expect((await h.herdr.recordedSubmittedPrompts()).count == 1)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue", "Continue"])
     }
 }

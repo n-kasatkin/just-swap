@@ -443,7 +443,6 @@ final class AntigravityAppModel {
             "antigravity.pool",
             "antigravity.liveProcessPolicy",
             "antigravity.restartHerdrSessions",
-            "antigravity.autoContinueOnQuotaInterrupt",
         ]
         return settings.filter {
             $0.section != SettingsLayout.autoswitchSection && !autoswitchTabKeys.contains($0.key)
@@ -611,16 +610,46 @@ final class AntigravityAppModel {
 
     // MARK: - Account Lifecycle Actions
 
+    var herdrSessions: [AntigravitySessionSnapshot] {
+        coordinatorState.sessions.filter(\.managedByHerdr)
+    }
+
+    func isActive(_ account: AntigravityAccount) -> Bool {
+        let sessions = herdrSessions
+        return sessions.isEmpty ? account.active : sessions.contains { $0.verifiedEmail?.lowercased() == account.id }
+    }
+
+    func needsAgySync(_ account: AntigravityAccount) -> Bool {
+        herdrSessions.contains { $0.verifiedEmail?.lowercased() != account.id }
+    }
+
     func addCurrent() async {
-        await runListAction(successNotice: "Added the current Antigravity account") {
-            _ = try await self.vault.addCurrent()
+        await runListAction(successNotice: nil) {
+            try await self.captureAndSwitch()
         }
     }
 
     func signInInteractive() async {
-        await runListAction(successNotice: "Signed in and captured Antigravity account") {
-            try await self.cli.loginInteractive()
-            _ = try await self.vault.captureLoggedInAccount()
+        await runListAction(successNotice: nil) {
+            try await self.captureAndSwitch { [cli = self.cli] in
+                try await cli.loginInteractive()
+            }
+        }
+    }
+
+    private func captureAndSwitch(login: (@Sendable () async throws -> Void)? = nil) async throws {
+        notice = nil
+        let captured = try await vault.captureLoggedInAccount(restorePrevious: true, login: login)
+        notice = "Saved \(captured.shortName) in slot \(captured.number)"
+        if captured.active {
+            coordinatorState = await coordinator.refreshSessionState()
+            guard needsAgySync(captured) else { return }
+        }
+        do {
+            try await requestManualSwitch(slot: captured.number, expectedEmail: captured.email)
+        } catch {
+            // The account is saved even if the coordinator cannot switch sessions.
+            actionError = error.localizedDescription
         }
     }
 
@@ -641,6 +670,7 @@ final class AntigravityAppModel {
     }
 
     func completeSignInNoBrowser(code: String) async -> Bool {
+        guard !listBusy else { return false }
         guard let session = noBrowserSession else {
             pageError = "No active login session"
             return false
@@ -657,9 +687,9 @@ final class AntigravityAppModel {
             noBrowserSession = nil
         }
         do {
-            _ = try await session.submitCode(trimmed)
-            let captured = try await vault.captureLoggedInAccount()
-            notice = "Added \(captured.shortName) as slot \(captured.number)"
+            try await captureAndSwitch {
+                _ = try await session.submitCode(trimmed)
+            }
             open(nil)
             tab = .accounts
             await reloadAll()
@@ -681,37 +711,39 @@ final class AntigravityAppModel {
             if let accountID = self.accounts.first(where: { $0.number == slot })?.id {
                 self.cancelVerificationPolling(accountID: accountID)
             }
-            try await self.cli.loginInteractive()
-            _ = try await self.vault.captureLoggedInAccount(expectedSlot: slot)
+            try await self.vault.captureLoggedInAccount(expectedSlot: slot, restorePrevious: true) { [cli = self.cli] in
+                try await cli.loginInteractive()
+            }
             self.notice = "Re-authenticated slot \(slot)"
         }
     }
 
     func switchTo(slot: Int) async {
-        var switchedSlot: Int?
         await runSlotAction(slot) {
-            let outcome = await self.coordinator.requestSwitch(toSlot: slot, source: .manual)
-            switch outcome {
-            case .switched(let res):
-                switchedSlot = res.switchResult.toSlot
-                if !res.warnings.isEmpty {
-                    self.notice = res.warnings.joined(separator: " · ")
-                } else {
-                    self.notice = nil
-                }
-            case .deferred:
-                // Pending state and delay reason are published in `coordinatorState`.
-                self.notice = nil
-            case .supersededByManual, .noChange:
-                break
-            case .failed(let message):
-                throw AntigravityError.ioFailed(message)
-            }
+            self.notice = nil
+            let email = self.accounts.first { $0.number == slot }?.email
+            try await self.requestManualSwitch(slot: slot, expectedEmail: email)
         }
-        if let switchedSlot {
+    }
+
+    private func requestManualSwitch(slot: Int, expectedEmail: String?) async throws {
+        let outcome = await coordinator.requestSwitch(toSlot: slot, source: .manual, expectedEmail: expectedEmail)
+        switch outcome {
+        case .switched(let res):
+            if !res.warnings.isEmpty { notice = res.warnings.joined(separator: " · ") }
             Task { @MainActor [weak self] in
-                await self?.refreshSlot(switchedSlot)
+                await self?.refreshSlot(res.switchResult.toSlot)
             }
+        case .deferred:
+            // Pending state and delay reason are published in coordinatorState.
+            break
+        case .supersededByManual, .noChange:
+            let pending = await coordinator.refreshSessionState().pendingSwitch
+            guard pending?.targetSlot == slot, pending?.targetEmail == expectedEmail else {
+                throw AntigravityError.ioFailed("Could not switch to slot \(slot). Try again when the current switch finishes.")
+            }
+        case .failed(let message):
+            throw AntigravityError.ioFailed(message)
         }
     }
 

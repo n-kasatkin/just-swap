@@ -88,6 +88,47 @@ struct AntigravityVaultTests {
         return vault
     }
 
+    @Test func loginKeepsRotatedDefaultUntilSwitch() async throws {
+        let dir = try makeTempDir("agy-login")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = try await makeSwitchVault(in: dir)
+        let source = makeCredential(email: "source@example.com", refresh: "rotated")
+        let added = makeCredential(email: "added@example.com", refresh: "new")
+        let service = vault.liveKeychainService
+        let account = vault.liveKeychainAccount
+        try await vault.keychain.write(service: service, account: account, value: source.encodedForKeychain())
+
+        let captured = try await vault.captureLoggedInAccount(restorePrevious: true) {
+            try await vault.keychain.write(service: service, account: account, value: added.encodedForKeychain())
+        }
+        #expect(!captured.active)
+        #expect((try await vault.loadState()).activeAccountNumber == 2)
+        #expect(try await vault.liveCredentialPayload()?.refreshTokenFingerprint == source.refreshTokenFingerprint)
+
+        let switched = try await vault.switchTo(slot: captured.number, expectedEmail: captured.email)
+        #expect(switched.fromSlot == 2)
+        #expect(try await vault.liveCredentialPayload()?.canonicalEmail == added.canonicalEmail)
+        #expect(try await vault.backupPayload(for: 2)?.refreshTokenFingerprint == source.refreshTokenFingerprint)
+    }
+
+    @Test func addCurrentCannotReplaceDefaultWhenItsBackupIsMissing() async throws {
+        let dir = try makeTempDir("agy-add-no-backup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = try await makeSwitchVault(in: dir)
+        let key = AntigravityLiveSlot.backupAccount(slot: 2, email: "source@example.com")
+        try await vault.keychain.delete(service: AntigravityLiveSlot.backupService, account: key)
+        let added = makeCredential(email: "added@example.com", refresh: "new")
+        try await vault.keychain.write(
+            service: vault.liveKeychainService, account: vault.liveKeychainAccount, value: added.encodedForKeychain()
+        )
+
+        await #expect(throws: AntigravityError.missingBackupCredential(slot: 2)) {
+            try await vault.captureLoggedInAccount(restorePrevious: true)
+        }
+        #expect((try await vault.loadState()).activeAccountNumber == 2)
+        #expect(try await vault.liveCredentialPayload()?.canonicalEmail == added.canonicalEmail)
+    }
+
     @Test func interruptedSwitchCompletesAfterKeychainCommit() async throws {
         let dir = try makeTempDir("agy-switch-commit")
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -23,7 +23,7 @@ struct AntigravityPrioritiesPage: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
                         if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 1) }
                         HStack(spacing: Theme.gap) {
-                            SlotTile(number: row.number, active: row.active, size: 20)
+                            SlotTile(number: row.number, active: model.isActive(row), size: 20)
                             Text(row.shortName).font(Theme.font(13, .medium)).lineLimit(1)
                             if !row.isEnabled { Text("disabled").font(Theme.font(10)).foregroundStyle(Theme.muted) }
                             Spacer(minLength: 4)

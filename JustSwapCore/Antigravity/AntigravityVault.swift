@@ -529,56 +529,59 @@ public actor AntigravityVault {
         try await captureLoggedInAccount(expectedSlot: expectedSlot, restorePrevious: false)
     }
 
-    /// Captures the account currently signed in to `agy` (e.g. after `agy login` or `--no-browser`),
-    /// verifies email match if `expectedSlot` is an existing slot, stores backup, and optionally
-    /// restores the previously active slot to the live Keychain.
+    /// Run the login under the vault lock so a switch or drift repair cannot replace its result.
+    /// The login callback must only drive the CLI and must not call back into the vault.
     @discardableResult
     public func captureLoggedInAccount(
         expectedSlot: Int? = nil,
-        restorePrevious: Bool = false
+        restorePrevious: Bool = false,
+        login: (@Sendable () async throws -> Void)? = nil
     ) async throws -> AntigravityAccount {
         try await withFileLock {
             _ = try await recoverInterruptedProbeUnlocked()
-            guard let rawLive = try await keychain.read(service: liveKeychainService, account: liveKeychainAccount) else {
-                throw AntigravityError.noLiveCredential
+            guard let login else {
+                return try await captureUnlocked(expectedSlot: expectedSlot, restorePrevious: restorePrevious, original: nil)
             }
-            let payload = try AntigravityCredentialPayload.decode(raw: rawLive)
-            var state = try loadStateUnlocked()
-            let previousActiveNumber = state.activeAccountNumber
-            let encoded = payload.encodedForKeychain()
+            let original = try await keychain.read(service: liveKeychainService, account: liveKeychainAccount)
+            do {
+                try await login()
+                return try await captureUnlocked(expectedSlot: expectedSlot, restorePrevious: restorePrevious, original: original)
+            } catch {
+                if let original,
+                   try await keychain.read(service: liveKeychainService, account: liveKeychainAccount) != original {
+                    try await keychain.write(service: liveKeychainService, account: liveKeychainAccount, value: original)
+                }
+                throw error
+            }
+        }
+    }
 
-            let slotNumber: Int
-            if let expectedSlot {
-                guard expectedSlot >= 1 else {
-                    throw AntigravityError.invalidSlot("Slot number must be >= 1")
+    private func captureUnlocked(
+        expectedSlot: Int?, restorePrevious: Bool, original: String?
+    ) async throws -> AntigravityAccount {
+        guard let payload = try await liveCredentialPayload() else { throw AntigravityError.noLiveCredential }
+        var state = try loadStateUnlocked()
+        let previousActiveNumber = state.activeAccountNumber
+        let encoded = payload.encodedForKeychain()
+
+        let slotNumber: Int
+        if let expectedSlot {
+            guard expectedSlot >= 1 else {
+                throw AntigravityError.invalidSlot("Slot number must be >= 1")
+            }
+            if let existingIdx = state.accounts.firstIndex(where: { $0.number == expectedSlot }) {
+                let existing = state.accounts[existingIdx]
+                if existing.email.lowercased() != payload.canonicalEmail {
+                    throw AntigravityError.accountMismatch(expected: existing.email, actual: payload.email)
                 }
-                if let existingIdx = state.accounts.firstIndex(where: { $0.number == expectedSlot }) {
-                    let existing = state.accounts[existingIdx]
-                    if existing.email.lowercased() != payload.canonicalEmail {
-                        throw AntigravityError.accountMismatch(expected: existing.email, actual: payload.email)
-                    }
-                    slotNumber = expectedSlot
-                    state.accounts[existingIdx].loginExpiresAt = payload.expiryDate
-                    state.accounts[existingIdx].lastFingerprint = payload.refreshTokenFingerprint
-                } else {
-                    if let dup = state.accounts.first(where: { $0.email.lowercased() == payload.canonicalEmail }) {
-                        throw AntigravityError.invalidSlot("Account \(payload.email) is already stored in slot \(dup.number)")
-                    }
-                    slotNumber = expectedSlot
-                    state.accounts.append(StoredAccount(
-                        number: slotNumber,
-                        email: payload.email,
-                        addedAt: now(),
-                        loginExpiresAt: payload.expiryDate,
-                        lastFingerprint: payload.refreshTokenFingerprint
-                    ))
-                }
-            } else if let existingIdx = state.accounts.firstIndex(where: { $0.email.lowercased() == payload.canonicalEmail }) {
-                slotNumber = state.accounts[existingIdx].number
+                slotNumber = expectedSlot
                 state.accounts[existingIdx].loginExpiresAt = payload.expiryDate
                 state.accounts[existingIdx].lastFingerprint = payload.refreshTokenFingerprint
             } else {
-                slotNumber = nextAvailableSlot(in: state.accounts)
+                if let dup = state.accounts.first(where: { $0.email.lowercased() == payload.canonicalEmail }) {
+                    throw AntigravityError.invalidSlot("Account \(payload.email) is already stored in slot \(dup.number)")
+                }
+                slotNumber = expectedSlot
                 state.accounts.append(StoredAccount(
                     number: slotNumber,
                     email: payload.email,
@@ -587,39 +590,59 @@ public actor AntigravityVault {
                     lastFingerprint: payload.refreshTokenFingerprint
                 ))
             }
-
-            state.accounts.sort { $0.number < $1.number }
-
-            // Save backup (preserving previous generation in `.prev`).
-            let backupAccount = AntigravityLiveSlot.backupAccount(slot: slotNumber, email: payload.email)
-            let prevBackupAccount = AntigravityLiveSlot.previousBackupAccount(slot: slotNumber, email: payload.email)
-            if let oldBackup = try await keychain.read(service: AntigravityLiveSlot.backupService, account: backupAccount) {
-                try? await keychain.write(service: AntigravityLiveSlot.backupService, account: prevBackupAccount, value: oldBackup)
-            }
-            try await keychain.write(service: AntigravityLiveSlot.backupService, account: backupAccount, value: encoded)
-
-            if restorePrevious,
-               let prevNum = previousActiveNumber,
-               prevNum != slotNumber,
-               let prevAcct = state.accounts.first(where: { $0.number == prevNum })
-            {
-                let prevKey = AntigravityLiveSlot.backupAccount(slot: prevAcct.number, email: prevAcct.email)
-                if let prevRaw = try await keychain.read(service: AntigravityLiveSlot.backupService, account: prevKey) {
-                    try await keychain.write(service: liveKeychainService, account: liveKeychainAccount, value: prevRaw)
-                    state.activeAccountNumber = prevNum
-                } else {
-                    state.activeAccountNumber = slotNumber
-                }
-            } else {
-                state.activeAccountNumber = slotNumber
-            }
-
-            try saveStateUnlocked(state)
-            appendLogUnlocked(level: "INFO", message: "Captured Antigravity account slot \(slotNumber) (\(payload.email))")
-
-            let stored = state.accounts.first(where: { $0.number == slotNumber })!
-            return makeAccount(from: stored, activeNumber: state.activeAccountNumber, hasStoredCredential: true)
+        } else if let existingIdx = state.accounts.firstIndex(where: { $0.email.lowercased() == payload.canonicalEmail }) {
+            slotNumber = state.accounts[existingIdx].number
+            state.accounts[existingIdx].loginExpiresAt = payload.expiryDate
+            state.accounts[existingIdx].lastFingerprint = payload.refreshTokenFingerprint
+        } else {
+            slotNumber = nextAvailableSlot(in: state.accounts)
+            state.accounts.append(StoredAccount(
+                number: slotNumber,
+                email: payload.email,
+                addedAt: now(),
+                loginExpiresAt: payload.expiryDate,
+                lastFingerprint: payload.refreshTokenFingerprint
+            ))
         }
+
+        state.accounts.sort { $0.number < $1.number }
+
+        let restore: String?
+        if restorePrevious, let prevNum = previousActiveNumber, prevNum != slotNumber {
+            let previous = state.accounts[try state.switchIndex(slot: prevNum, expectedEmail: nil)]
+            // The live token may have rotated since the last backup.
+            if let original,
+               (try? AntigravityCredentialPayload.decode(raw: original))?.canonicalEmail == previous.email.lowercased() {
+                restore = original
+            } else {
+                guard let backup = try await backupPayload(for: previous) else {
+                    throw AntigravityError.missingBackupCredential(slot: prevNum)
+                }
+                guard backup.canonicalEmail == previous.email.lowercased() else {
+                    throw AntigravityError.accountMismatch(expected: previous.email, actual: backup.email)
+                }
+                restore = backup.encodedForKeychain()
+            }
+        } else {
+            restore = nil
+            state.activeAccountNumber = slotNumber
+        }
+
+        // Save backup (preserving previous generation in `.prev`).
+        let backupAccount = AntigravityLiveSlot.backupAccount(slot: slotNumber, email: payload.email)
+        let prevBackupAccount = AntigravityLiveSlot.previousBackupAccount(slot: slotNumber, email: payload.email)
+        if let oldBackup = try await keychain.read(service: AntigravityLiveSlot.backupService, account: backupAccount) {
+            try? await keychain.write(service: AntigravityLiveSlot.backupService, account: prevBackupAccount, value: oldBackup)
+        }
+        try await keychain.write(service: AntigravityLiveSlot.backupService, account: backupAccount, value: encoded)
+        if let restore {
+            try await keychain.write(service: liveKeychainService, account: liveKeychainAccount, value: restore)
+        }
+        try saveStateUnlocked(state)
+        appendLogUnlocked(level: "INFO", message: "Captured Antigravity account slot \(slotNumber) (\(payload.email))")
+
+        let stored = state.accounts.first(where: { $0.number == slotNumber })!
+        return makeAccount(from: stored, activeNumber: state.activeAccountNumber, hasStoredCredential: true)
     }
 
     // MARK: - Transactional Switch

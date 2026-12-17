@@ -17,6 +17,9 @@ struct AntigravitySubagentTrackerTests {
         let parent = UUID().uuidString
         let child = UUID().uuidString
         let nested = UUID().uuidString
+        for id in [parent, child, nested] {
+            try createConversationDatabase(id, home: home)
+        }
         try link(child, to: parent, home: home)
         try link(nested, to: child, home: home)
 
@@ -186,9 +189,7 @@ struct AntigravitySubagentTrackerTests {
         #expect(revivalPrompt.contains("send_message"))
 
         let emptyPrompt = AntigravitySubagentTracker.buildContinuationPrompt(inFlightSubagents: [])
-        #expect(!emptyPrompt.isEmpty)
-        #expect(!emptyPrompt.contains("\n"))
-        #expect(emptyPrompt.lowercased().contains("quota"))
+        #expect(emptyPrompt == "Continue")
     }
 
     @Test("Returns empty when transcript is missing or subagents replied, were killed, or are stale orphans")

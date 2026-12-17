@@ -1,7 +1,12 @@
 import Darwin
 import Foundation
+import SQLite3
 
 // MARK: - Types & Protocol
+
+enum HerdrPromptError: Error {
+    case blocked
+}
 
 public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var paneID: String
@@ -135,6 +140,7 @@ public struct AntigravityHerdrRestartResult: Sendable, Equatable {
 
 public protocol AntigravityHerdrRestarting: Sendable {
     func inspectAgyPanes() async -> AntigravityHerdrInspection
+    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) async -> String?
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult
@@ -163,12 +169,6 @@ public extension AntigravityHerdrRestarting {
     ) async -> AntigravityHerdrRestartResult {
         await stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking)
     }
-
-    func waitForAgentReady(paneID: String, timeoutMs: Int) async -> Bool {
-        true
-    }
-
-    func submitPrompt(paneID: String, text: String) async throws {}
 }
 
 // MARK: - Live Herdr Restarter
@@ -296,6 +296,56 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
     }
 
+    public func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane]) -> String? {
+        var checked = Set<String>()
+        for pane in panes {
+            let unverifiable = "Cannot verify background tasks in Herdr pane \(pane.paneID)"
+            guard let root = pane.conversationID else { return unverifiable }
+            var pending = [root]
+            while let id = pending.popLast() {
+                guard id.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { return unverifiable }
+                guard checked.insert(id).inserted else { continue }
+                do {
+                    if try hasBackgroundWork(in: id) {
+                        return "Waiting for background tasks to finish in Herdr pane \(pane.paneID)"
+                    }
+                    let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
+                    for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasSuffix(".json") {
+                        pending.append(String(name.dropLast(5)))
+                    }
+                } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+                    // Conversations without subagents have no subagents directory.
+                    continue
+                } catch {
+                    return unverifiable
+                }
+            }
+        }
+        return nil
+    }
+
+    private func hasBackgroundWork(in id: String) throws -> Bool {
+        let path = "\(cliDirectory.path)/conversations/\(id).db"
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        // A normal read-only connection includes committed changes still in the WAL.
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        // Finished (3) and cancelled (6) tasks no longer need the process.
+        let sql = "SELECT 1 FROM steps WHERE task_details IS NOT NULL AND (status IS NULL OR status NOT IN (3,6)) LIMIT 1"
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw CocoaError(.fileReadUnknown)
+        }
+    }
+
     /// Resumes only verified-idle panes that carry an exact conversation ID.
     /// Busy panes or panes without a conversation ID are never interrupted or guessed.
     public func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
@@ -350,7 +400,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             )
         }
 
-        var eligible: [AntigravityHerdrPane] = []
+        var candidates: [AntigravityHerdrPane] = []
         var identities: [String: ProcessIdentity] = [:]
         var blocked: [AntigravityHerdrPaneFailure] = []
         var warnings: [String] = []
@@ -432,11 +482,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if !process.flags.isEmpty {
                 candidate.extraArgs = process.flags
             }
-            eligible.append(candidate)
+            candidates.append(candidate)
         }
 
         // A switch needs every pane. A standalone restart may skip unsafe panes.
-        guard !eligible.isEmpty, !requireAll || blocked.isEmpty else {
+        guard !candidates.isEmpty, !requireAll || blocked.isEmpty else {
             return AntigravityHerdrRestartResult(
                 restartedPanes: [],
                 failedPanes: [],
@@ -445,19 +495,41 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             )
         }
 
-        // Exit agy cleanly back to the shell prompt.
-        for pane in eligible {
+        // Check the other panes before interrupting the first, then recheck each just before sending.
+        if requireAll, let reason = backgroundWorkBlockReason(Array(candidates.dropFirst())) {
+            return AntigravityHerdrRestartResult(
+                blockedPanes: candidates.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
+                warnings: [reason]
+            )
+        }
+
+        var eligible: [AntigravityHerdrPane] = []
+        for pane in candidates {
+            if let reason = backgroundWorkBlockReason([pane]) {
+                blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
+                warnings.append(reason)
+                if requireAll { break }
+                continue
+            }
+            eligible.append(pane)
             _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
         }
+        guard !eligible.isEmpty else { return AntigravityHerdrRestartResult(blockedPanes: blocked, warnings: warnings) }
         await sleepHandler(interruptDelay)
 
         // A second interrupt confirms exit only while the same agy session is still foreground.
+        var protectedIDs = Set<String>()
         if let current = await listAgyPanes(using: herdr) {
             for pane in eligible {
                 guard current.contains(where: {
                     $0.paneID == pane.paneID && $0.conversationID == pane.conversationID
                         && ($0.pid == nil || $0.pid == pane.pid)
                 }), await readPaneProcess(pane, using: herdr) != nil else { continue }
+                if let reason = backgroundWorkBlockReason([pane]) {
+                    warnings.append(reason)
+                    protectedIDs.insert(pane.paneID)
+                    continue
+                }
                 _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
             }
         }
@@ -466,7 +538,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         // Never queue more keystrokes for a shell that may already be back at its prompt.
         var confirmedExitedIDs = await waitForExits(eligible, identities: identities, using: herdr, attempts: exitPollAttempts)
         if let shouldEscalate {
-            var targets = eligible.filter { identities[$0.paneID] != nil }
+            var targets = eligible.filter { identities[$0.paneID] != nil && !protectedIDs.contains($0.paneID) }
             for (signal, attempts) in [(SIGTERM, 15), (SIGKILL, 5)] {
                 var signaled: [AntigravityHerdrPane] = []
                 for pane in targets where !confirmedExitedIDs.contains(pane.paneID) {
@@ -482,8 +554,12 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                           Self.canEscalate(livePane, allowInterruptWorking: allowInterruptWorking),
                           await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: true)?.approvalPending == false,
                           await readPaneProcess(pane, using: herdr)?.pid == pid,
-                          await shouldEscalate(), !Task.isCancelled,
-                          processIdentity(pid) == identity, sendSignal(pid, signal) else { continue }
+                          await shouldEscalate(), !Task.isCancelled else { continue }
+                    if let reason = backgroundWorkBlockReason([pane]) {
+                        warnings.append(reason)
+                        continue
+                    }
+                    guard processIdentity(pid) == identity, sendSignal(pid, signal) else { continue }
                     signaled.append(pane)
                 }
                 guard !signaled.isEmpty else { break }
@@ -621,6 +697,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             max(commandTimeout, 15.0)
         )
         guard result.status == 0 else {
+            if result.stderrText.contains("agent_blocked")
+                || String(decoding: result.stdout, as: UTF8.self).contains("agent_blocked") {
+                throw HerdrPromptError.blocked
+            }
             throw AntigravityError.cliFailed(status: result.status, message: Self.extractErrorMessage(result))
         }
     }

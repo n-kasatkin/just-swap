@@ -1,7 +1,18 @@
 import Foundation
 import os
+import SQLite3
 import Testing
 @testable import JustSwapCore
+
+func createConversationDatabase(_ id: String, home: URL) throws {
+    let directory = home.appendingPathComponent(".gemini/antigravity-cli/conversations")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    try #require(sqlite3_open(directory.appendingPathComponent("\(id).db").path, &db) == SQLITE_OK)
+    let sql = "CREATE TABLE steps(status INTEGER, task_details BLOB)"
+    try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+}
 
 private let foregroundAgyProcess = ProcessResult(
     status: 0,
@@ -26,8 +37,75 @@ private final class HerdrListCounter: @unchecked Sendable {
 
 @Suite("Antigravity Herdr restarter")
 struct AntigravityHerdrRestarterTests {
+    @Test("An unfinished nested task in the WAL protects the parent until the task finishes")
+    func waitsForNestedBackgroundTask() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let parent = UUID().uuidString
+        let child = UUID().uuidString
+        let nested = UUID().uuidString
+        for id in [parent, child, nested] {
+            try createConversationDatabase(id, home: home)
+        }
+        let cli = home.appendingPathComponent(".gemini/antigravity-cli")
+        for (root, agent) in [(parent, child), (child, nested)] {
+            let directory = cli.appendingPathComponent("brain/\(root)/.system_generated/subagents")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(#"{"conversationId":"\#(agent)"}"#.utf8).write(to: directory.appendingPathComponent("\(agent).json"))
+        }
+
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(cli.appendingPathComponent("conversations/\(nested).db").path, &db) == SQLITE_OK)
+        let sql = "PRAGMA journal_mode=WAL; INSERT INTO steps VALUES (1,NULL),(6,X'01'),(2,X'02')"
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        let restarter = AntigravityHerdrRestarter(homeDirectory: home)
+        let panes = [AntigravityHerdrPane(paneID: "p1", conversationID: parent)]
+        #expect(restarter.backgroundWorkBlockReason(panes) != nil)
+        try #require(sqlite3_exec(db, "UPDATE steps SET status=3 WHERE status=2", nil, nil, nil) == SQLITE_OK)
+        #expect(restarter.backgroundWorkBlockReason(panes) == nil)
+    }
+
+    @Test("An unverifiable conversation leaves every session running even on emergency switches")
+    func missingDatabaseBlocksEmergencySwitch() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let first = UUID().uuidString
+        let missing = UUID().uuidString
+        try createConversationDatabase(first, home: home)
+        let running = OSAllocatedUnfairLock(initialState: true)
+        let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in
+                if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
+                var output = "auto mode"
+                if args == ["agent", "list"] {
+                    output = running.withLock { $0 } ? """
+                        {"result":{"agents":[
+                            {"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"\(first)"}},
+                            {"pane_id":"p2","agent":"agy","status":"working","agent_session":{"value":"\(missing)"}}
+                        ]}}
+                        """ : #"{"result":{"agents":[]}}"#
+                } else if args.starts(with: ["pane", "send-keys"]) {
+                    running.withLock { $0 = false }
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let inspection = await restarter.inspectAgyPanes()
+        let result = await restarter.stopAgyPanes(inspection.panes, allowInterruptWorking: true)
+        #expect(result.blockedPanes.contains { $0.pane.paneID == "p2" })
+        let remaining = await restarter.inspectAgyPanes()
+        #expect(remaining.panes.map(\.conversationID) == [first, missing])
+    }
+
     @Test("Resumes only verified-idle agy panes with exact conversation ID and blocks busy or missing-ID panes")
-    func resumesVerifiedIdleAndBlocksUnsafePanes() async {
+    func resumesVerifiedIdleAndBlocksUnsafePanes() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("bf840ed8-be66-4b03-9240-2cd222cd2123f", home: home)
         let recorded = HerdrListCounter()
         let initialListJSON = """
         {
@@ -83,6 +161,7 @@ struct AntigravityHerdrRestarterTests {
         let emptyListJSON = #"{"result":{"agents":[]}}"#
 
         let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
                 let listCount = recorded.record(args)
@@ -245,7 +324,12 @@ struct AntigravityHerdrRestarterTests {
     }
 
     @Test("Preserves execution mode from pane snapshot, blocks on approval prompt, and skips relaunch if agy does not exit")
-    func preservesModeBlocksApprovalAndVerifiesExitBeforeRelaunch() async {
+    func preservesModeBlocksApprovalAndVerifiesExitBeforeRelaunch() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for id in ["conv-auto-1", "conv-manual-4", "conv-stuck-9"] {
+            try createConversationDatabase(id, home: home)
+        }
         // 1. Snapshot parsing across all execution modes, ANSI escapes, JSON envelope,
         // bracketed badges, bottom-4-line window, Unicode case-folding, and approval prompt.
         let autoSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
@@ -315,6 +399,7 @@ struct AntigravityHerdrRestarterTests {
         // [Approval required] even when executionMode was already set to "auto".
         let modeRecorder = HerdrListCounter()
         let modeRestarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
                 let count = modeRecorder.record(args)
@@ -375,6 +460,7 @@ struct AntigravityHerdrRestarterTests {
         // An agy process still present after exit attempts cannot be resumed.
         let stuckListJSON = #"{"result":{"agents":[{"pane_id":"w1:p9","agent":"agy","status":"idle","agent_session":{"value":"conv-stuck-9"}}]}}"#
         let stuckRestarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
                 if args == ["agent", "list"] {
@@ -399,6 +485,9 @@ struct AntigravityHerdrRestarterTests {
 
     @Test("Preserves flags and recreates a missing tab when resuming")
     func preservesExtraFlagsAndRecreatesMissingTab() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("conv-work-5", home: home)
         let extracted = AntigravityHerdrRestarter.extractPreservedFlags(
             fromCommandLine: #"agy --conversation old-conv -r other --mode auto --dangerously-skip-permissions --model gemini-3-pro --effort=high --add-dir /tmp/one --add-dir "/tmp/two dir""#
         )
@@ -427,6 +516,7 @@ struct AntigravityHerdrRestarterTests {
         let tabCreateJSON = #"{"result":{"root_pane":{"pane_id":"w1:p99"}}}"#
 
         let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
                 let listCount = log.record(args)
@@ -489,7 +579,10 @@ struct AntigravityHerdrRestarterTests {
     }
 
     @Test("A slow agy exit leaves the original shell available for resume")
-    func resumesInOriginalPaneAfterSlowExit() async {
+    func resumesInOriginalPaneAfterSlowExit() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("slow", home: home)
         actor Terminal {
             var elapsed: Duration?
             var shellOpen = true
@@ -520,6 +613,7 @@ struct AntigravityHerdrRestarterTests {
 
         let terminal = Terminal()
         let restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in await terminal.run(args) },
             sleepHandler: { await terminal.advance($0) }
@@ -531,7 +625,10 @@ struct AntigravityHerdrRestarterTests {
         #expect(result.restartedPanes.first?.conversationID == "slow")
     }
 
-    private func stopHungPane(reusePID: Bool) async -> AntigravityHerdrRestartResult {
+    private func stopHungPane(reusePID: Bool) async throws -> AntigravityHerdrRestartResult {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("stuck", home: home)
         struct Session {
             var elapsed: Duration = .zero
             var terminatingSince: Duration?
@@ -539,6 +636,7 @@ struct AntigravityHerdrRestarterTests {
         }
         let session = OSAllocatedUnfairLock(initialState: Session())
         var restarter = AntigravityHerdrRestarter(
+            homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in
                 if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
@@ -582,15 +680,15 @@ struct AntigravityHerdrRestarterTests {
     }
 
     @Test("Smart switching can resume a hung session after both shutdown grace periods")
-    func stopsHungSessionForSmartSwitch() async {
-        let result = await stopHungPane(reusePID: false)
+    func stopsHungSessionForSmartSwitch() async throws {
+        let result = try await stopHungPane(reusePID: false)
         #expect(result.restartedPanes.map(\.conversationID) == ["stuck"])
         #expect(result.failedPanes.isEmpty)
     }
 
     @Test("A new agy process reusing the same PID after termination keeps the pane occupied")
-    func protectsReusedPIDDuringSmartSwitch() async {
-        let result = await stopHungPane(reusePID: true)
+    func protectsReusedPIDDuringSmartSwitch() async throws {
+        let result = try await stopHungPane(reusePID: true)
         #expect(result.restartedPanes.isEmpty)
         #expect(result.failedPanes.map(\.pane.paneID) == ["p1"])
     }

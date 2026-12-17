@@ -521,7 +521,13 @@ struct AntigravityAutoSwitchTests {
         try Data(firstLine.utf8).write(to: logURL)
         try FileManager.default.setAttributes([.modificationDate: firstSignalTime], ofItemAtPath: logURL.path)
 
-        let firstOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: firstSignalTime)
+        await h.herdr.setBackgroundWork(true)
+        await h.engine.checkQuotaExhaustionWatchdog(now: firstSignalTime)
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+        #expect(await h.herdr.inspectAgyPanes().panes.first?.conversationID == "conv-429")
+        await h.engine.reconcilePendingSwitch()
+        await h.herdr.setBackgroundWork(false)
+        let firstOutcome = await h.engine.reconcilePendingSwitch()
         if case .switched(let res) = firstOutcome {
             #expect(res.switchResult.toSlot == 2)
             #expect(res.source == .automatic(trigger: "quota-exhausted"))

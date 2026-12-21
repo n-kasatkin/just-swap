@@ -18,7 +18,6 @@ public enum AntigravityError: Error, LocalizedError, Equatable, Sendable {
     case missingBackupCredential(slot: Int)
     case invalidSetting(key: String, reason: String)
     case invalidSlot(String)
-    case liveProcessDeferred(pids: [Int32])
     case ioFailed(String)
 
     public var errorDescription: String? {
@@ -39,8 +38,6 @@ public enum AntigravityError: Error, LocalizedError, Equatable, Sendable {
             return "No stored Keychain backup for Antigravity slot \(slot)"
         case .invalidSetting(let key, let reason): return "Invalid setting '\(key)': \(reason)"
         case .invalidSlot(let m): return m
-        case .liveProcessDeferred(let pids):
-            return "Deferred because running agy process(es) detected: \(pids.map(String.init).joined(separator: ", "))"
         case .ioFailed(let m): return "Storage error: \(m)"
         }
     }
@@ -328,94 +325,6 @@ public enum AntigravityPoolTarget: String, Codable, Sendable, CaseIterable, Equa
     }
 }
 
-public enum AntigravityLiveProcessPolicy: Codable, Sendable, Equatable, Hashable {
-    case smartSwitch
-    case newSessionsOnly
-    case waitUntilClosed
-    case unknown(String)
-
-    public static var selectableCases: [AntigravityLiveProcessPolicy] {
-        [.smartSwitch, .newSessionsOnly, .waitUntilClosed]
-    }
-
-    public var rawValue: String {
-        switch self {
-        case .smartSwitch: return "smart-switch"
-        case .newSessionsOnly: return "new-sessions-only"
-        case .waitUntilClosed: return "wait-until-closed"
-        case .unknown(let value): return value
-        }
-    }
-
-    public var label: String {
-        switch self {
-        case .smartSwitch: return "Smart switch"
-        case .newSessionsOnly: return "New sessions only"
-        case .waitUntilClosed: return "Wait until closed"
-        case .unknown(let value): return "Unknown (\(value))"
-        }
-    }
-
-    public var summary: String {
-        switch self {
-        case .smartSwitch:
-            return "Switch between turns or immediately at the quota limit. Keep timers and schedules running in Just Swap."
-        case .newSessionsOnly:
-            return "Change the launch default without restarting existing terminals. When Keychain identity is shared with running agy sessions, wait until they close."
-        case .waitUntilClosed:
-            return "Hold account changes until all running agy sessions exit, including idle sessions, then recheck eligibility."
-        case .unknown(let value):
-            return "Unrecognized policy '\(value)'. Changes are deferred safely until you pick a supported mode."
-        }
-    }
-
-    public var isUnknown: Bool {
-        if case .unknown = self { return true }
-        return false
-    }
-
-    public var allowsHerdrRestartControl: Bool {
-        self == .smartSwitch
-    }
-
-    /// Parses a persisted or user-supplied policy string.
-    /// Legacy `"defer"` maps to `.waitUntilClosed`, legacy `"warn"` maps to `.smartSwitch`
-    /// (with `migratedFromWarn == true`), and unknown values are preserved as `.unknown(raw)`.
-    public static func parse(_ raw: String) -> (policy: AntigravityLiveProcessPolicy, migratedFromWarn: Bool) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch trimmed.lowercased() {
-        case "smart-switch", "smartswitch", "smart_switch":
-            return (.smartSwitch, false)
-        case "new-sessions-only", "newsessionsonly", "new_sessions_only":
-            return (.newSessionsOnly, false)
-        case "wait-until-closed", "waituntilclosed", "wait_until_closed", "defer":
-            return (.waitUntilClosed, false)
-        case "warn":
-            return (.smartSwitch, true)
-        default:
-            return (.unknown(trimmed), false)
-        }
-    }
-
-    /// Strict parser for interactive `setSetting` calls; rejects unknown values.
-    public init?(strictRawValue: String) {
-        let (parsed, _) = Self.parse(strictRawValue)
-        if parsed.isUnknown { return nil }
-        self = parsed
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = try container.decode(String.self)
-        self = Self.parse(raw).policy
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
-    }
-}
-
 // MARK: - Session & Coordinator State
 
 public enum AntigravitySessionState: String, Codable, Sendable, Equatable {
@@ -513,22 +422,19 @@ public struct AntigravityPendingSwitch: Codable, Sendable, Equatable {
     public var source: AntigravitySwitchSource
     public var reason: String
     public var queuedAt: Date
-    public var emergencyQuotaInterrupt: Bool
 
     public init(
         targetSlot: Int,
         targetEmail: String,
         source: AntigravitySwitchSource,
         reason: String,
-        queuedAt: Date,
-        emergencyQuotaInterrupt: Bool = false
+        queuedAt: Date
     ) {
         self.targetSlot = targetSlot
         self.targetEmail = targetEmail
         self.source = source
         self.reason = reason
         self.queuedAt = queuedAt
-        self.emergencyQuotaInterrupt = emergencyQuotaInterrupt
     }
 }
 
@@ -1007,11 +913,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     public var strategy: String
     public var unhealthyTicks: Int
     public var pool: AntigravityPoolTarget
-    public var liveProcessPolicy: AntigravityLiveProcessPolicy
     public var guardKeychainDrift: Bool
     public var restartHerdrSessions: Bool
-    /// One-time migration notice flag set when a legacy `"warn"` policy is decoded into `.smartSwitch`.
-    public var warnMigrationNoticePending: Bool
 
     public init(
         threshold: Double = 90.0,
@@ -1022,10 +925,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         strategy: String = "best",
         unhealthyTicks: Int = 3,
         pool: AntigravityPoolTarget = .gemini,
-        liveProcessPolicy: AntigravityLiveProcessPolicy = .smartSwitch,
         guardKeychainDrift: Bool = true,
-        restartHerdrSessions: Bool = true,
-        warnMigrationNoticePending: Bool = false
+        restartHerdrSessions: Bool = true
     ) {
         self.threshold = threshold
         self.weeklyThreshold = weeklyThreshold
@@ -1035,10 +936,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         self.strategy = strategy
         self.unhealthyTicks = unhealthyTicks
         self.pool = pool
-        self.liveProcessPolicy = liveProcessPolicy
         self.guardKeychainDrift = guardKeychainDrift
         self.restartHerdrSessions = restartHerdrSessions
-        self.warnMigrationNoticePending = warnMigrationNoticePending
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1050,10 +949,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         case strategy
         case unhealthyTicks
         case pool
-        case liveProcessPolicy
         case guardKeychainDrift
         case restartHerdrSessions
-        case warnMigrationNoticePending
     }
 
     public init(from decoder: Decoder) throws {
@@ -1067,17 +964,6 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         self.strategy = try c.decodeIfPresent(String.self, forKey: .strategy) ?? d.strategy
         self.unhealthyTicks = try c.decodeIfPresent(Int.self, forKey: .unhealthyTicks) ?? d.unhealthyTicks
         self.pool = try c.decodeIfPresent(AntigravityPoolTarget.self, forKey: .pool) ?? d.pool
-
-        let storedNotice = try c.decodeIfPresent(Bool.self, forKey: .warnMigrationNoticePending)
-        if let rawPolicy = try c.decodeIfPresent(String.self, forKey: .liveProcessPolicy) {
-            let parsed = AntigravityLiveProcessPolicy.parse(rawPolicy)
-            self.liveProcessPolicy = parsed.policy
-            self.warnMigrationNoticePending = storedNotice ?? parsed.migratedFromWarn
-        } else {
-            self.liveProcessPolicy = d.liveProcessPolicy
-            self.warnMigrationNoticePending = storedNotice ?? false
-        }
-
         self.guardKeychainDrift = try c.decodeIfPresent(Bool.self, forKey: .guardKeychainDrift) ?? d.guardKeychainDrift
         self.restartHerdrSessions = try c.decodeIfPresent(Bool.self, forKey: .restartHerdrSessions) ?? d.restartHerdrSessions
     }
@@ -1092,12 +978,8 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         try c.encode(strategy, forKey: .strategy)
         try c.encode(unhealthyTicks, forKey: .unhealthyTicks)
         try c.encode(pool, forKey: .pool)
-        try c.encode(liveProcessPolicy, forKey: .liveProcessPolicy)
         try c.encode(guardKeychainDrift, forKey: .guardKeychainDrift)
         try c.encode(restartHerdrSessions, forKey: .restartHerdrSessions)
-        if warnMigrationNoticePending {
-            try c.encode(warnMigrationNoticePending, forKey: .warnMigrationNoticePending)
-        }
     }
 
     public static let defaults = AntigravitySettings()
@@ -1194,17 +1076,6 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 help: "Which Antigravity quota pool drives switching (Gemini-first by default)."
             ),
             ConfigSetting(
-                key: "antigravity.liveProcessPolicy",
-                value: .string(liveProcessPolicy.rawValue),
-                isSet: liveProcessPolicy != d.liveProcessPolicy,
-                kind: "choice",
-                default: .string(d.liveProcessPolicy.rawValue),
-                min: nil,
-                max: nil,
-                choices: AntigravityLiveProcessPolicy.selectableCases.map(\.rawValue),
-                help: "How running agy CLI sessions are handled when switching accounts."
-            ),
-            ConfigSetting(
                 key: "antigravity.guardKeychainDrift",
                 value: .bool(guardKeychainDrift),
                 isSet: guardKeychainDrift != d.guardKeychainDrift,
@@ -1276,15 +1147,6 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 throw AntigravityError.invalidSetting(key: key, reason: "Must be gemini, all, or claude-gpt")
             }
             pool = p
-        case "antigravity.liveProcessPolicy":
-            guard let policy = AntigravityLiveProcessPolicy(strictRawValue: trimmed) else {
-                throw AntigravityError.invalidSetting(
-                    key: key,
-                    reason: "Must be smart-switch, new-sessions-only, or wait-until-closed"
-                )
-            }
-            liveProcessPolicy = policy
-            warnMigrationNoticePending = false
         case "antigravity.guardKeychainDrift":
             switch trimmed.lowercased() {
             case "true", "1", "yes", "on": guardKeychainDrift = true
@@ -1315,9 +1177,6 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         case "autoswitch.strategy": strategy = d.strategy
         case "autoswitch.unhealthyTicks": unhealthyTicks = d.unhealthyTicks
         case "antigravity.pool": pool = d.pool
-        case "antigravity.liveProcessPolicy":
-            liveProcessPolicy = d.liveProcessPolicy
-            warnMigrationNoticePending = false
         case "antigravity.guardKeychainDrift": guardKeychainDrift = d.guardKeychainDrift
         case "antigravity.restartHerdrSessions": restartHerdrSessions = d.restartHerdrSessions
         default:
@@ -1349,7 +1208,6 @@ public enum AntigravityAutoEvent: Codable, Sendable, Equatable {
         warnings: [String]
     )
     case noSwitch(timestamp: Date, reason: String, detail: String?)
-    case deferred(timestamp: Date, reason: String, runningPIDs: [Int32])
     case quarantined(timestamp: Date, slot: Int, email: String, reason: String)
     case unquarantined(timestamp: Date, slot: Int, email: String)
     case allExhausted(timestamp: Date, earliestResetAt: Date?)
@@ -1368,7 +1226,6 @@ public enum AntigravityAutoEvent: Codable, Sendable, Equatable {
         case .poll(let ts, _, _, _, _, _, _, _),
              .switched(let ts, _, _, _, _, _, _),
              .noSwitch(let ts, _, _),
-             .deferred(let ts, _, _),
              .quarantined(let ts, _, _, _),
              .unquarantined(let ts, _, _),
              .allExhausted(let ts, _),

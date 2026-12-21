@@ -169,24 +169,11 @@ struct AntigravitySessionsCard: View {
         if state.pendingSwitch != nil || actionMessage != nil {
             Card {
                 if let pending = state.pendingSwitch {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: Theme.gap) {
-                            Text("Switching to \(shortLabel(for: pending)) when ready")
-                                .font(Theme.font(11, .medium))
-                                .foregroundStyle(Theme.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 4)
-                            ChipButton(title: "Cancel", icon: "xmark") {
-                                Task { await model.cancelPendingSwitch() }
-                            }
-                            .fixedSize()
-                        }
-                        if let delay = state.delayReason, !delay.isEmpty {
-                            Text(delay)
-                                .font(Theme.font(10))
-                                .foregroundStyle(Theme.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    HStack(spacing: Theme.gap) {
+                        ProgressView().controlSize(.small)
+                        Text("Switching to \(shortLabel(for: pending))…")
+                            .font(Theme.font(11, .medium))
+                            .foregroundStyle(Theme.primary)
                     }
                 }
 
@@ -666,7 +653,7 @@ struct AntigravityAccountActions: View {
             }
             HStack(spacing: 6) {
                 if !row.active {
-                    ChipButton(title: "Switch to", icon: "arrow.left.arrow.right") {
+                    ChipButton(title: "Switch now", icon: "arrow.left.arrow.right") {
                         Task { await model.switchTo(slot: row.number) }
                     }
                 } else if model.needsAgySync(row) {

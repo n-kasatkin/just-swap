@@ -139,7 +139,7 @@ final class AntigravityAppModel {
         startupTask = Task {
             _ = try? await vault.recoverInterruptedProbeIfNeeded()
             guard !Task.isCancelled else { return }
-            coordinatorState = await coordinator.reconcileOnStartup(automaticEnabled: autoEnabled && autoswitchAvailable)
+            coordinatorState = await coordinator.reconcileOnStartup()
             await reloadAll()
             guard !Task.isCancelled else { return }
             startEventSubscription()
@@ -160,15 +160,6 @@ final class AntigravityAppModel {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
                     if case .failed(let message) = outcome {
                         model.actionError = message
-                    } else if case .switched(let res) = outcome, !res.source.isAutomatic {
-                        if !res.warnings.isEmpty {
-                            model.notice = res.warnings.joined(separator: " · ")
-                        }
-                        await model.reloadAll()
-                        let switchedSlot = res.switchResult.toSlot
-                        Task { @MainActor [weak model] in
-                            await model?.refreshSlot(switchedSlot)
-                        }
                     }
                 }
             }
@@ -280,8 +271,6 @@ final class AntigravityAppModel {
             autoStatus = .watching
         case .noSwitch(_, let reason, let detail):
             lastDecision = detail.map { "\(reason) (\($0))" } ?? reason
-        case .deferred(_, let reason, _):
-            lastDecision = reason
         case .switched(_, let trigger, _, _, let toSlot, _, let warnings):
             if warnings.isEmpty {
                 lastDecision = "switched → #\(toSlot) (\(trigger))"
@@ -442,7 +431,6 @@ final class AntigravityAppModel {
     var generalSettings: [ConfigSetting] {
         let autoswitchTabKeys: Set<String> = [
             "antigravity.pool",
-            "antigravity.liveProcessPolicy",
             "antigravity.restartHerdrSessions",
         ]
         return settings.filter {
@@ -621,7 +609,7 @@ final class AntigravityAppModel {
     }
 
     func needsAgySync(_ account: AntigravityAccount) -> Bool {
-        herdrSessions.contains { $0.verifiedEmail?.lowercased() != account.id }
+        herdrSessions.contains { $0.verifiedEmail != nil && $0.verifiedEmail?.lowercased() != account.id }
     }
 
     func addCurrent() async {
@@ -728,16 +716,15 @@ final class AntigravityAppModel {
     }
 
     private func requestManualSwitch(slot: Int, expectedEmail: String?) async throws {
-        let outcome = await coordinator.requestSwitch(toSlot: slot, source: .manual, expectedEmail: expectedEmail)
+        let outcome = await engine.switchManually(toSlot: slot, expectedEmail: expectedEmail)
         switch outcome {
         case .switched(let res):
             if !res.warnings.isEmpty { notice = res.warnings.joined(separator: " · ") }
             Task { @MainActor [weak self] in
                 await self?.refreshSlot(res.switchResult.toSlot)
             }
-        case .deferred:
-            // Pending state and delay reason are published in coordinatorState.
-            break
+        case .noChange(reason: "already-active"):
+            return
         case .supersededByManual, .noChange:
             let pending = await coordinator.refreshSessionState().pendingSwitch
             guard pending?.targetSlot == slot, pending?.targetEmail == expectedEmail else {
@@ -748,11 +735,6 @@ final class AntigravityAppModel {
         }
     }
 
-    func cancelPendingSwitch() async {
-        await coordinator.cancelPendingSwitch(reason: "Cancelled from menu")
-        await reload()
-    }
-
     func resumeSession(id: String) async {
         let result = await coordinator.resumeSession(id: id)
         if !result.warnings.isEmpty {
@@ -761,18 +743,6 @@ final class AntigravityAppModel {
             notice = nil
         }
         await reloadAll()
-    }
-
-    func acknowledgeWarnMigrationNotice() async {
-        do {
-            var current = try await vault.loadSettings()
-            current.warnMigrationNoticePending = false
-            try await vault.saveSettings(current)
-            antigravitySettings = current
-            settings = current.toConfigSettings()
-        } catch {
-            configError = error.localizedDescription
-        }
     }
 
     func setAlias(slot: Int, alias: String?) async {

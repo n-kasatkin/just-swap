@@ -29,7 +29,6 @@ public struct AntigravityCoordinatedSwitchResult: Sendable, Equatable {
 
 public enum AntigravitySwitchOutcome: Sendable, Equatable {
     case switched(AntigravityCoordinatedSwitchResult)
-    case deferred(reason: String, runningPIDs: [Int32], pending: AntigravityPendingSwitch?)
     case supersededByManual
     case noChange(reason: String)
     case failed(String)
@@ -115,14 +114,12 @@ public actor AntigravitySwitchCoordinator {
     // mutation, committingFrom identifies a possibly interrupted transaction.
     private struct Journal: Codable, Sendable, Equatable {
         var intent: AntigravityPendingSwitch?
-        var retry: Retry
         var sessions: [String: RetainedFailure]
         var committingFrom: Account?
         var timers: [RestoredTimer]?
         var adoptedThrough: [String: Int]?
     }
 
-    private var switchRetry = Retry()
     private var committingFrom: Account?
     private var savedJournal: Journal?
     private var journalError: String?
@@ -130,19 +127,9 @@ public actor AntigravitySwitchCoordinator {
     private var purging = false
     private var cancellationEpoch: UInt64 = 0
     private var automaticCancellationEpoch: UInt64 = 0
-    private var automaticEnabledAtLoad = true
-    private var revalidateOnRestart = false
-    // A delayed 429 belongs only to the same live sessions. Never restore this authority from disk.
-    private var quotaPanes: [AntigravityHerdrPane]?
-
-    public var needsAutomaticRevalidation: Bool {
-        (revalidateOnRestart || (pendingSwitch?.emergencyQuotaInterrupt == true && quotaPanes == nil)) && pendingSwitch != nil && failedResumeByPaneID.isEmpty
-            && journalError == nil && (switchRetry.next ?? .distantPast) <= now()
-    }
-
     public var hasDurableRecovery: Bool {
-        needsJournalLoad || journalError != nil || committingFrom != nil || quotaPanes != nil || !failedResumeByPaneID.isEmpty
-            || (switchRetry.next != nil && !needsAutomaticRevalidation)
+        needsJournalLoad || journalError != nil || committingFrom != nil
+            || failedResumeByPaneID.values.contains { $0.awaitingPrompt != true }
     }
 
     private struct VerifiedBinding: Sendable, Equatable {
@@ -159,17 +146,8 @@ public actor AntigravitySwitchCoordinator {
     private let exitGraceInterval: Duration
     private let now: @Sendable () -> Date
 
-    private var pendingReselect: (@Sendable () async throws -> Int?)?
-    private var pendingSwitch: AntigravityPendingSwitch? {
-        didSet {
-            if pendingSwitch?.emergencyQuotaInterrupt != true { quotaPanes = nil }
-            if pendingSwitch == nil {
-                pendingReselect = nil
-                switchRetry = Retry()
-                revalidateOnRestart = false
-            }
-        }
-    }
+    private var pendingSwitch: AntigravityPendingSwitch?
+    private var evaluationID: UUID?
     private var isEvaluatingPending = false
     private var failedResumeByPaneID: [String: RetainedFailure] = [:]
     private var lastPublishedState = AntigravitySwitchCoordinatorState()
@@ -229,7 +207,7 @@ public actor AntigravitySwitchCoordinator {
     @discardableResult
     private func checkpoint() -> Bool {
         guard !needsJournalLoad else { return false }
-        let journal = Journal(intent: pendingSwitch, retry: switchRetry,
+        let journal = Journal(intent: pendingSwitch,
                               sessions: failedResumeByPaneID, committingFrom: committingFrom,
                               timers: timers, adoptedThrough: adoptedThrough)
         do {
@@ -251,9 +229,8 @@ public actor AntigravitySwitchCoordinator {
     }
 
     @discardableResult
-    public func reconcileOnStartup(automaticEnabled: Bool = true) async -> AntigravitySwitchCoordinatorState {
+    public func reconcileOnStartup() async -> AntigravitySwitchCoordinatorState {
         guard !isEvaluatingPending else { return lastPublishedState }
-        automaticEnabledAtLoad = automaticEnabled
         if needsJournalLoad {
             isEvaluatingPending = true
             do {
@@ -278,14 +255,9 @@ public actor AntigravitySwitchCoordinator {
                 if journal.intent != nil {
                     for id in journal.sessions.keys { journal.sessions[id]?.continueInterrupted = false }
                 }
-                if journal.intent?.source.isAutomatic == true {
-                    // A previous 429 cannot authorize interrupting today's work.
-                    journal.intent?.emergencyQuotaInterrupt = false
-                    if !automaticEnabledAtLoad { journal.intent = nil }
-                }
-                pendingSwitch = journal.intent
-                switchRetry = journal.intent == nil ? Retry() : journal.retry
-                revalidateOnRestart = pendingSwitch?.source.isAutomatic == true
+                // Recovery may reopen interrupted conversations, never replay a stale request
+                // against an account or process the user has since changed.
+                pendingSwitch = nil
                 timers = journal.timers ?? []
                 adoptedThrough = journal.adoptedThrough ?? [:]
                 failedResumeByPaneID = journal.sessions
@@ -354,8 +326,7 @@ public actor AntigravitySwitchCoordinator {
         toSlot targetSlot: Int,
         source: AntigravitySwitchSource,
         expectedEmail: String? = nil,
-        emergencyQuotaInterrupt: Bool = false,
-        reselect: (@Sendable () async throws -> Int?)? = nil
+        expectedSourceEmail: String? = nil
     ) async -> AntigravitySwitchOutcome {
         guard !purging, !needsJournalLoad, journalError == nil else {
             return .failed(journalError ?? "Waiting for Antigravity recovery")
@@ -369,6 +340,7 @@ public actor AntigravitySwitchCoordinator {
             return .supersededByManual
         }
 
+        let initialPIDs = Set(cli.runningAgyPIDs())
         let epoch = cancellationEpoch
         let automaticEpoch = automaticCancellationEpoch
         if !source.isAutomatic, let old = pendingSwitch, old.source.isAutomatic {
@@ -393,19 +365,14 @@ public actor AntigravitySwitchCoordinator {
             targetEmail: target.email,
             source: source,
             reason: "Preparing switch to slot \(target.number)",
-            queuedAt: pendingSwitch?.targetSlot == target.number && pendingSwitch?.source == source
-                ? (pendingSwitch?.queuedAt ?? now())
-                : now(),
-            emergencyQuotaInterrupt: emergencyQuotaInterrupt
+            queuedAt: now()
         )
-        if !source.isAutomatic, !isEvaluatingPending,
-           failedResumeByPaneID.values.allSatisfy({ $0.awaitingPrompt == true }) {
+        if !isEvaluatingPending, failedResumeByPaneID.values.allSatisfy({ $0.awaitingPrompt == true }) {
             // A new selection supersedes pending prompts, never a missing conversation.
             failedResumeByPaneID.removeAll()
         }
         if !failedResumeByPaneID.isEmpty {
             // An external login may have changed Keychain while a launch was pending.
-            // Keep the journal intact, including any queued switch after rollback.
             guard !source.isAutomatic, !isEvaluatingPending,
                   failedResumeByPaneID.values.allSatisfy({
                       $0.targetSlot == target.number && $0.targetEmail == target.email
@@ -435,44 +402,50 @@ public actor AntigravitySwitchCoordinator {
             return .noChange(reason: "commit-in-progress")
         }
         if source.isAutomatic && pendingSwitch?.source == .manual { return .supersededByManual }
-        revalidateOnRestart = false
-        if source.isAutomatic, pendingSwitch?.source.isAutomatic == true,
-           pendingSwitch?.targetSlot == target.number, pendingSwitch?.targetEmail == target.email {
-            switchRetry.next = nil
-        } else {
-            switchRetry = Retry()
-        }
-        pendingReselect = reselect
-        pendingSwitch = candidate
-        guard checkpoint() else { return .failed(journalError ?? "Cannot save switch request") }
-
-        return await evaluateAndCommitPending()
-    }
-
-    /// Revalidates and advances any pending switch (automatic or manual) if sessions are now safe.
-    @discardableResult
-    public func reconcileAndProcessPending() async -> AntigravitySwitchOutcome? {
-        guard !isEvaluatingPending else {
+        // A manual selection may take over during automatic preflight, before
+        // any session has been journaled or interrupted.
+        if isEvaluatingPending && (source.isAutomatic || pendingSwitch?.source.isAutomatic != true) {
             return .noChange(reason: "commit-in-progress")
         }
+        let id = UUID()
+        evaluationID = id
+        isEvaluatingPending = true
+        pendingSwitch = candidate
+        defer {
+            if evaluationID == id {
+                pendingSwitch = nil
+                evaluationID = nil
+                isEvaluatingPending = false
+                checkpoint()
+            }
+        }
+        guard checkpoint() else { return .failed(journalError ?? "Cannot save switch request") }
+        let result = await evaluateAndCommitPending(candidate, initialPIDs: initialPIDs,
+                                                    expectedSourceEmail: expectedSourceEmail)
+        if evaluationID == id, lastPublishedState.pendingSwitch != nil {
+            pendingSwitch = nil
+            _ = await refreshSessionState()
+        }
+        return result
+    }
+
+    /// Retry session recovery only. Account switches are single-use.
+    @discardableResult
+    public func reconcileAndProcessPending() async -> AntigravitySwitchOutcome? {
+        guard !isEvaluatingPending else { return .noChange(reason: "commit-in-progress") }
         if needsJournalLoad {
-            _ = await reconcileOnStartup(automaticEnabled: automaticEnabledAtLoad)
+            _ = await reconcileOnStartup()
             return nil
         }
         if journalError != nil && !checkpoint() { return .failed(journalError ?? "Cannot save switch") }
-        guard failedResumeByPaneID.isEmpty, pendingSwitch != nil else {
-            _ = await refreshSessionState()
-            return nil
-        }
-        guard !needsAutomaticRevalidation, (switchRetry.next ?? .distantPast) <= now() else { return nil }
-        return await evaluateAndCommitPending()
+        _ = await refreshSessionState()
+        return nil
     }
 
     /// Cancels a pending automatic switch (for example when autoswitch is disabled).
     /// Leaves a pending manual switch intact.
     public func cancelPendingAutomaticSwitch(reason: String = "Autoswitch disabled") async {
         automaticCancellationEpoch &+= 1
-        if needsJournalLoad { automaticEnabledAtLoad = false }
         guard !purging, committingFrom == nil else { return }
         guard let pending = pendingSwitch, pending.source.isAutomatic else {
             _ = await refreshSessionState()
@@ -510,7 +483,8 @@ public actor AntigravitySwitchCoordinator {
     ) async -> (AntigravityHerdrRestartResult, [String: AntigravityHerdrPane]) {
         guard !launch.restartedPanes.isEmpty else { return (launch, [:]) }
         var live: [String: AntigravityHerdrPane] = [:]
-        // Herdr may report a successful start before agent list exposes the conversation.
+        // Herdr can expose the conversation before agy's status line shows the account.
+        let accounts = (try? await vault.loadState())?.accounts ?? []
         for attempt in 0..<exitGraceAttempts {
             if attempt > 0 {
                 if Task.isCancelled { break }
@@ -522,7 +496,10 @@ public actor AntigravitySwitchCoordinator {
                 continue
             }
             live = Dictionary(uniqueKeysWithValues: inspection.panes.map { ($0.paneID, $0) })
-            if launch.restartedPanes.allSatisfy({ live[$0.paneID]?.hasExactConversationID == true }) { break }
+            if launch.restartedPanes.allSatisfy({ pane in
+                live[pane.paneID]?.conversationID == pane.conversationID
+                    && paneMatchesTargetAccount(live[pane.paneID], targetEmail: targetEmail, accounts: accounts)
+            }) { break }
         }
         var checked = launch
         checked.restartedPanes = []
@@ -764,17 +741,11 @@ public actor AntigravitySwitchCoordinator {
 
     // MARK: - Core Revalidation & Commit
 
-    private func evaluateAndCommitPending() async -> AntigravitySwitchOutcome {
-        guard !isEvaluatingPending else {
-            return .noChange(reason: "commit-in-progress")
-        }
-        isEvaluatingPending = true
-        defer { isEvaluatingPending = false }
-
-        guard var pending = pendingSwitch else {
-            return .noChange(reason: "no-pending-switch")
-        }
-
+    private func evaluateAndCommitPending(
+        _ pending: AntigravityPendingSwitch,
+        initialPIDs: Set<Int32>,
+        expectedSourceEmail: String?
+    ) async -> AntigravitySwitchOutcome {
         let settings = (try? await vault.loadSettings()) ?? .defaults
         let vaultState: AntigravityVault.VaultState
         do {
@@ -782,241 +753,64 @@ public actor AntigravitySwitchCoordinator {
         } catch {
             return .failed(error.localizedDescription)
         }
-
-        // A slot number can be reused after an account is removed.
         guard let target = await validateTarget(slot: pending.targetSlot, source: pending.source, state: vaultState),
               target.email == pending.targetEmail else {
-            return await retrySwitch(pending, reason: "Waiting for the original target account in slot \(pending.targetSlot)")
+            return .failed("Target account changed in slot \(pending.targetSlot)")
         }
-        if pending.source.isAutomatic && target.number == vaultState.activeAccountNumber {
-            if pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source {
-                pendingSwitch = nil
-                checkpoint()
-            }
-            await publish(buildState(
-                vaultState: vaultState,
-                settings: settings,
-                runningPIDs: cli.runningAgyPIDs(),
-                herdr: await herdrRestarter.inspectAgyPanes(),
-                switchingPaneIDs: [],
-                delayReason: nil
-            ))
-            return .noChange(reason: "already-active")
+        let original = vaultState.accounts.first { $0.number == vaultState.activeAccountNumber }
+        if let expectedSourceEmail, original?.email != expectedSourceEmail {
+            return .noChange(reason: "source-changed")
         }
+        let liveIsTarget = (try? await vault.liveCredentialPayload())?.canonicalEmail == target.email.lowercased()
+        let alreadyActive = original?.number == target.number && liveIsTarget
+        if alreadyActive && pending.source.isAutomatic { return .noChange(reason: "already-active") }
 
-        let runningPIDs = cli.runningAgyPIDs()
         let herdr = await herdrRestarter.inspectAgyPanes()
-        guard pendingSwitch?.targetSlot == pending.targetSlot && pendingSwitch?.source == pending.source else {
-            return .noChange(reason: "pending-superseded")
-        }
-        let unmanagedPIDs = Self.unmanagedPIDs(runningPIDs: runningPIDs, herdrPanes: herdr.panes)
-        let hasAnyRunning = !runningPIDs.isEmpty || !herdr.panes.isEmpty
-        if let quotaPanes, !herdr.panes.allSatisfy({ live in
-            quotaPanes.contains { $0.paneID == live.paneID && $0.conversationID == live.conversationID && $0.pid == live.pid }
-        }) {
-            self.quotaPanes = nil
-            return .noChange(reason: "quota-session-changed")
-        }
-
-        guard failedResumeByPaneID.isEmpty else { return .noChange(reason: "recovery-in-progress") }
-        // Evaluate policy.
-        switch settings.liveProcessPolicy {
-        case .unknown(let raw):
-            let reason = "Unknown running-sessions policy '\(raw)' — deferring change safely"
-            pending.reason = reason
-            pendingSwitch = pending
-            await publish(buildState(
-                vaultState: vaultState,
-                settings: settings,
-                runningPIDs: runningPIDs,
-                herdr: herdr,
-                switchingPaneIDs: [],
-                delayReason: reason
-            ))
-            return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-
-        case .waitUntilClosed:
-            if hasAnyRunning {
-                let count = max(runningPIDs.count, herdr.panes.count)
-                let reason = "Waiting until \(count) running agy session(s) close"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-            return await commitSwitch(
-                target: target,
-                pending: pending,
-                settings: settings,
-                vaultState: vaultState,
-                herdrPanesToResume: []
-            )
-
-        case .newSessionsOnly:
-            if hasAnyRunning {
-                let count = max(runningPIDs.count, herdr.panes.count)
-                let reason = "Shared Keychain isolation is unavailable while \(count) agy session(s) are running; waiting for closure"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-            return await commitSwitch(
-                target: target,
-                pending: pending,
-                settings: settings,
-                vaultState: vaultState,
-                herdrPanesToResume: []
-            )
-
-        case .smartSwitch:
-            if !hasAnyRunning {
-                return await commitSwitch(
-                    target: target,
-                    pending: pending,
-                    settings: settings,
-                    vaultState: vaultState,
-                    herdrPanesToResume: []
-                )
-            }
-
-            // Unmanaged terminals (outside Herdr) are treated as unknown and defer changes.
-            if !unmanagedPIDs.isEmpty {
-                let pidList = unmanagedPIDs.map(String.init).joined(separator: ", ")
-                let reason = "Waiting for unmanaged agy terminal(s) (PID \(pidList)) to close"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-
-            // All running sessions are Herdr panes.
-            if !settings.restartHerdrSessions {
-                let reason = "Waiting for \(herdr.panes.count) running Herdr agy session(s) to close (Herdr resume is off)"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-
-            // For non-emergency switches, every pane must be verified idle (never interrupt busy turns).
-            if !pending.emergencyQuotaInterrupt {
-                let busyPanes = herdr.panes.filter { !$0.isVerifiedIdle }
-                if !busyPanes.isEmpty {
-                    let ids = busyPanes.map(\.paneID).joined(separator: ", ")
-                    let reason = "Waiting for busy session(s) to finish turn (\(ids))"
-                    pending.reason = reason
-                    pendingSwitch = pending
-                    await publish(buildState(
-                        vaultState: vaultState,
-                        settings: settings,
-                        runningPIDs: runningPIDs,
-                        herdr: herdr,
-                        switchingPaneIDs: [],
-                        delayReason: reason
-                    ))
-                    return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-                }
-            }
-
-            // Every pane must carry an exact conversation ID (missing ID blocks restart).
-            let missingIDPanes = herdr.panes.filter { !$0.hasExactConversationID }
-            if !missingIDPanes.isEmpty {
-                let ids = missingIDPanes.map(\.paneID).joined(separator: ", ")
-                let reason = "Blocked: Herdr pane(s) missing exact conversation ID (\(ids))"
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState,
-                    settings: settings,
-                    runningPIDs: runningPIDs,
-                    herdr: herdr,
-                    switchingPaneIDs: [],
-                    delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-
-            var panes = herdr.panes
-            var workReason: String?
-            for index in panes.indices {
-                let work = await herdrRestarter.backgroundWork(in: panes[index])
-                if let reason = work.blockReason {
-                    workReason = reason
-                    break
-                }
-                if !work.schedules.isEmpty { panes[index].schedules = work.schedules }
-                if !pending.emergencyQuotaInterrupt, let id = panes[index].conversationID,
-                   !inFlightSubagentsProvider(id).isEmpty {
-                    workReason = "Waiting for active subagents to finish"
-                    break
-                }
-            }
-            guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
-            if let reason = workReason {
-                if pending.emergencyQuotaInterrupt { quotaPanes = herdr.panes }
-                pending.reason = reason
-                pendingSwitch = pending
-                await publish(buildState(
-                    vaultState: vaultState, settings: settings, runningPIDs: runningPIDs,
-                    herdr: herdr, switchingPaneIDs: [], delayReason: reason
-                ))
-                return .deferred(reason: reason, runningPIDs: runningPIDs, pending: pending)
-            }
-
-            return await commitSwitch(
-                target: target,
-                pending: pending,
-                settings: settings,
-                vaultState: vaultState,
-                herdrPanesToResume: panes
-            )
-        }
-    }
-
-    private func scheduleRetry(_ reason: String) {
-        switchRetry.schedule(after: now())
-        pendingSwitch?.reason = reason + ". Retry scheduled."
-        if pendingSwitch?.source.isAutomatic == true {
-            pendingSwitch?.emergencyQuotaInterrupt = false
-            revalidateOnRestart = true
-        }
-    }
-
-    private func retrySwitch(_ pending: AntigravityPendingSwitch, reason: String) async -> AntigravitySwitchOutcome {
         guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
-        scheduleRetry(reason)
-        checkpoint()
-        _ = await refreshSessionState()
-        return .failed(reason)
+        var panes: [AntigravityHerdrPane] = []
+        var warnings: [String] = []
+        let unmanaged = Self.unmanagedPIDs(runningPIDs: Array(initialPIDs), herdrPanes: herdr.panes)
+        if !unmanaged.isEmpty {
+            warnings.append("Left unmanaged agy terminals running. Restart them to use the new account.")
+        }
+        // A session without a safe recovery path stays open. It cannot hold
+        // up the launch default or other independently resumable sessions.
+        let canResume = herdr.panes.isEmpty ? false : await herdrRestarter.supportsExactResume()
+        let groups = Dictionary(grouping: herdr.panes, by: \.conversationID)
+        for var pane in herdr.panes {
+            // The user signed in outside JustSwap. Adopt the live credential without interrupting agy.
+            if liveIsTarget && !alreadyActive { continue }
+            // Sync an already-active account only where a different identity is visible.
+            if alreadyActive && !reportsAnotherAccount(pane, expected: target.email) { continue }
+            if paneMatchesTargetAccount(pane, targetEmail: target.email, accounts: vaultState.accounts) { continue }
+            guard canResume else {
+                warnings.append("Left Herdr pane \(pane.paneID) open because agy could not confirm conversation resume support.")
+                continue
+            }
+            guard herdr.available, herdr.error == nil, settings.restartHerdrSessions,
+                  pane.hasExactConversationID, groups[pane.conversationID]?.count == 1,
+                  !pane.hasPendingInput,
+                  pane.isVerifiedIdle || ["running", "working"].contains(pane.status?.lowercased() ?? "") else {
+                warnings.append("Left Herdr pane \(pane.paneID) open. Restart it to use the new account.")
+                continue
+            }
+            let work = await herdrRestarter.backgroundWork(in: pane)
+            if let reason = work.blockReason {
+                warnings.append("Left Herdr pane \(pane.paneID) open. \(reason)")
+                continue
+            }
+            if !work.schedules.isEmpty { pane.schedules = work.schedules }
+            panes.append(pane)
+        }
+        guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
+        if alreadyActive && panes.isEmpty && warnings.isEmpty { return .noChange(reason: "already-active") }
+        guard initialPIDs == Set(cli.runningAgyPIDs()) else {
+            return .failed("agy processes changed during the switch. No session was interrupted.")
+        }
+        return await commitSwitch(
+            target: target, pending: pending, settings: settings, vaultState: vaultState,
+            herdrPanesToResume: panes, initialPIDs: initialPIDs, warnings: warnings
+        )
     }
 
     private func canEscalate(_ pending: AntigravityPendingSwitch, settings: AntigravitySettings,
@@ -1030,25 +824,25 @@ public actor AntigravitySwitchCoordinator {
     }
 
     private func commitSwitch(
-        target initialTarget: AntigravityVault.StoredAccount,
+        target: AntigravityVault.StoredAccount,
         pending: AntigravityPendingSwitch,
         settings: AntigravitySettings,
         vaultState: AntigravityVault.VaultState,
-        herdrPanesToResume: [AntigravityHerdrPane]
+        herdrPanesToResume: [AntigravityHerdrPane],
+        initialPIDs: Set<Int32>,
+        warnings: [String]
     ) async -> AntigravitySwitchOutcome {
-        var target = initialTarget
-        let reselect = pendingReselect
+        let owner = evaluationID
         let original = vaultState.accounts.first { $0.number == vaultState.activeAccountNumber }
         var stopped: [AntigravityHerdrPane] = []
         let source = original.map { Account(slot: $0.number, email: $0.email) }
-        func abort(_ reason: String, uncertain: [AntigravityHerdrPane] = [], retry: Bool = true) async -> AntigravitySwitchOutcome {
+        func abort(_ reason: String, uncertain: [AntigravityHerdrPane] = []) async -> AntigravitySwitchOutcome {
+            guard evaluationID == owner else {
+                return .noChange(reason: "pending-superseded")
+            }
             committingFrom = nil
             if pendingSwitch == pending {
-                if retry {
-                    scheduleRetry(reason)
-                } else {
-                    pendingSwitch = nil
-                }
+                pendingSwitch = nil
             }
             let interrupted = stopped + uncertain
             for pane in herdrPanesToResume {
@@ -1082,20 +876,18 @@ public actor AntigravitySwitchCoordinator {
                 switchingPaneIDs: switchingIDs,
                 delayReason: nil
             ))
-            guard let source, await liveAccountMatches(slot: source.slot, email: source.email) else {
+            guard let source, await liveAccountMatches(slot: source.slot, email: source.email),
+                  initialPIDs == Set(cli.runningAgyPIDs()) else {
                 return await abort("Verify the active agy account before restarting Herdr sessions")
             }
             guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
-            guard Set(herdrPanesToResume.compactMap(\.conversationID)).count == herdrPanesToResume.count else {
-                return await retrySwitch(pending, reason: "Cannot uniquely identify Herdr conversations")
-            }
             // Persist recovery data before the very first keystroke.
             for pane in herdrPanesToResume {
                 failedResumeByPaneID[pane.paneID] = RetainedFailure(
                     pane: pane, targetSlot: source.slot, targetEmail: source.email,
                     reason: "Waiting for agy to exit before restoring Herdr pane \(pane.paneID)",
                     waitForExitUntil: now().addingTimeInterval(90),
-                    subagents: pending.emergencyQuotaInterrupt ? (pane.conversationID.map(inFlightSubagentsProvider) ?? []) : [],
+                    subagents: pane.conversationID.map(inFlightSubagentsProvider) ?? [],
                     continueInterrupted: true, capturedAt: now()
                 )
             }
@@ -1104,7 +896,7 @@ public actor AntigravitySwitchCoordinator {
             }
             let result = await herdrRestarter.stopAgyPanes(
                 herdrPanesToResume,
-                allowInterruptWorking: pending.emergencyQuotaInterrupt,
+                allowInterruptWorking: true,
                 shouldEscalate: { [weak self] in
                     await self?.canEscalate(pending, settings: settings, original: source) == true
                 }
@@ -1117,47 +909,24 @@ public actor AntigravitySwitchCoordinator {
                     uncertain: result.failedPanes.map(\.pane)
                 )
             }
-
-            // Allow a brief grace period for exiting agy processes to disappear from `ps`.
-            if !cli.runningAgyPIDs().isEmpty {
-                for _ in 0..<exitGraceAttempts {
-                    if Task.isCancelled { break }
-                    if exitGraceInterval > .zero {
-                        try? await Task.sleep(for: exitGraceInterval)
-                    }
-                    if Task.isCancelled || cli.runningAgyPIDs().isEmpty {
-                        break
-                    }
-                }
-            }
         }
 
-        guard pendingSwitch == pending, cli.runningAgyPIDs().isEmpty else {
-            return await abort("Switch cancelled or agy still running")
+        // Only the processes actually selected for restart must exit.
+        let allowedPIDs = initialPIDs.subtracting(stopped.compactMap(\.pid))
+        for _ in 0..<exitGraceAttempts where !stopped.isEmpty {
+            if Task.isCancelled || Set(cli.runningAgyPIDs()).isSubset(of: allowedPIDs) { break }
+            if exitGraceInterval > .zero { try? await Task.sleep(for: exitGraceInterval) }
         }
-        if let reselect {
-            do {
-                guard let slot = try await reselect(),
-                      let selected = await validateTarget(slot: slot, source: pending.source) else {
-                    return await abort("No eligible account after quota refresh", retry: false)
-                }
-                target = selected
-            } catch {
-                return await abort(error.localizedDescription)
-            }
+        guard pendingSwitch == pending, Set(cli.runningAgyPIDs()).isSubset(of: allowedPIDs) else {
+            return await abort("Switch cancelled or agy sessions changed")
         }
         guard (try? await vault.loadSettings()) == settings,
-              pendingSwitch == pending, !Task.isCancelled, cli.runningAgyPIDs().isEmpty else {
+              pendingSwitch == pending, !Task.isCancelled, Set(cli.runningAgyPIDs()).isSubset(of: allowedPIDs) else {
             return await abort("Switch cancelled because settings or sessions changed")
         }
 
-        var selected = pending
-        selected.targetSlot = target.number
-        selected.targetEmail = target.email
-        pendingSwitch = selected
         committingFrom = source
         guard checkpoint() else {
-            pendingSwitch = pending
             return await abort(journalError ?? "Cannot journal switch")
         }
 
@@ -1168,10 +937,10 @@ public actor AntigravitySwitchCoordinator {
                 force: false,
                 trigger: pending.source.trigger,
                 recordHistory: false,
-                expectedEmail: target.email
+                expectedEmail: target.email,
+                expectedSourceEmail: pending.source.isAutomatic ? original?.email : nil
             )
         } catch {
-            pendingSwitch = pending
             return await abort("Switch to slot \(target.number) failed: \(error.localizedDescription)")
         }
 
@@ -1185,8 +954,8 @@ public actor AntigravitySwitchCoordinator {
         }
         let interrupted = failedResumeByPaneID
         checkpoint()
-        var combinedWarnings = switchResult.warnings
-        var fullyVerified = true
+        var combinedWarnings = switchResult.warnings + warnings
+        var fullyVerified = warnings.isEmpty
         var restartedCount = 0
         var failedPaneIDs: [String] = []
 
@@ -1449,8 +1218,8 @@ public actor AntigravitySwitchCoordinator {
                 reason = "Missing exact conversation ID"
                 canResume = false
             } else if pendingSwitch != nil {
-                state = .waiting
-                reason = delayReason ?? "Waiting to switch"
+                state = .switching
+                reason = delayReason
                 canResume = false
             } else if verifiedBinding != nil {
                 state = .verified
@@ -1459,7 +1228,7 @@ public actor AntigravitySwitchCoordinator {
             } else {
                 state = .unverified
                 reason = "Idle; session account identity not verified"
-                canResume = settings.liveProcessPolicy == .smartSwitch && pane.hasExactConversationID
+                canResume = settings.restartHerdrSessions && pane.hasExactConversationID
             }
 
             sessions.append(AntigravitySessionSnapshot(
@@ -1518,7 +1287,7 @@ public actor AntigravitySwitchCoordinator {
                 verifiedEmail: nil,
                 pendingTargetSlot: pendingSwitch?.targetSlot,
                 pendingTargetEmail: pendingSwitch?.targetEmail,
-                state: pendingSwitch != nil ? .waiting : .unverified,
+                state: .unverified,
                 reason: reason,
                 canResume: false
             ))

@@ -88,6 +88,22 @@ struct AntigravityVaultTests {
         return vault
     }
 
+    @Test func staleAutoswitchPreservesManualLogin() async throws {
+        let dir = try makeTempDir("agy-stale")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = try await makeSwitchVault(in: dir)
+        let login = makeCredential(email: "target@example.com", refresh: "manual-login")
+        try await vault.keychain.write(
+            service: vault.liveKeychainService, account: vault.liveKeychainAccount, value: login.encodedForKeychain()
+        )
+        await #expect(throws: AntigravityError.self) {
+            _ = try await vault.switchTo(slot: 1, expectedSourceEmail: "source@example.com")
+        }
+        try await vault.switchTo(slot: 1)
+        #expect(try await vault.liveCredentialPayload()?.refreshTokenFingerprint == login.refreshTokenFingerprint)
+        #expect(try await vault.loadState().activeAccountNumber == 1)
+    }
+
     @Test func loginKeepsRotatedDefaultUntilSwitch() async throws {
         let dir = try makeTempDir("agy-login")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -372,6 +388,7 @@ struct AntigravityVaultTests {
         #!/bin/sh
         set -eu
         [ "$1" = "usage" ] && [ "$2" = "--json" ]
+        [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ]
         [ "$SSH_CONNECTION" = "127.0.0.1 0 127.0.0.1 0" ]
         [ "$BROWSER" = "/usr/bin/false" ]
         [ -z "${ANTIGRAVITY_CONFIG_DIR:-}" ]

@@ -78,7 +78,6 @@ struct AntigravityAutoswitchTab: View {
     private func activeControls(_ keys: [ConfigSetting]) -> Int {
         (model.autoEnabled && model.autoswitchAvailable ? 1 : 0)
             + (model.setting(AntigravityStrategyCard.key)?.isSet == true ? 1 : 0)
-            + (model.setting(AntigravityRunningSessionsCard.policyKey)?.isSet == true ? 1 : 0)
             + (model.setting(AntigravityRunningSessionsCard.herdrKey)?.isSet == true ? 1 : 0)
             + keys.filter(\.isSet).count
     }
@@ -203,52 +202,21 @@ struct AntigravityStrategyCard: View {
 }
 
 struct AntigravityRunningSessionsCard: View {
-    static let policyKey = "antigravity.liveProcessPolicy"
     static let herdrKey = "antigravity.restartHerdrSessions"
     @Bindable var model: AntigravityAppModel
 
     var body: some View {
-        let policySetting = model.setting(Self.policyKey)
-        let policy = model.antigravitySettings.liveProcessPolicy
-        let allowsHerdr = policy.allowsHerdrRestartControl
-
         Card {
             HStack(alignment: .center, spacing: Theme.gap) {
                 Image(systemName: "terminal")
                     .font(Theme.font(14)).foregroundStyle(Theme.secondary).frame(width: 16)
                 Text("Running sessions").font(Theme.font(13, .medium))
                 Spacer(minLength: Theme.gap)
-                AntigravityChoicePicker(model: model, key: Self.policyKey) { raw in
-                    AntigravityLiveProcessPolicy.parse(raw).policy.label
-                }
-                if policySetting?.isSet == true {
-                    Button { Task { await model.unsetConfig(key: Self.policyKey) } } label: {
-                        Image(systemName: "arrow.uturn.backward").font(Theme.font(11))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.muted).help("Reset to Smart switch")
-                }
             }
-
-            Text(policy.summary)
+            Text("Manual and automatic switches start immediately. Sessions that cannot be safely resumed stay open on their current account.")
                 .font(Theme.font(11))
-                .foregroundStyle(policy.isUnknown ? Theme.warn : Theme.secondary)
+                .foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-
-            if model.antigravitySettings.warnMigrationNoticePending {
-                HStack(alignment: .top, spacing: Theme.gap) {
-                    Image(systemName: "info.circle").font(Theme.font(11)).foregroundStyle(Theme.accentInk)
-                    Text("Legacy 'Warn only' moved to Smart switch. At the quota limit, interrupted turns resume on the new account.")
-                        .font(Theme.font(10))
-                        .foregroundStyle(Theme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    ChipButton(title: "Got it", icon: nil) {
-                        Task { await model.acknowledgeWarnMigrationNotice() }
-                    }
-                }
-                .padding(6)
-                .background(Theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-            }
 
             Rectangle().fill(Theme.hairline).frame(height: 1)
 
@@ -256,10 +224,8 @@ struct AntigravityRunningSessionsCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Resume Herdr sessions")
                         .font(Theme.font(12, .medium))
-                        .foregroundStyle(allowsHerdr ? Theme.primary : Theme.muted)
-                    Text(allowsHerdr
-                         ? "Reopen each conversation and send Continue after verifying the new account"
-                         : "Smart switch only; your preference is preserved while inactive")
+                        .foregroundStyle(Theme.primary)
+                    Text("Resume saved conversations and continue interrupted work after verifying the new account.")
                         .font(Theme.font(10))
                         .foregroundStyle(Theme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -270,12 +236,7 @@ struct AntigravityRunningSessionsCard: View {
                     set: { v in Task { await model.setConfig(key: Self.herdrKey, value: v ? "true" : "false") } }
                 ))
                 .systemSwitch()
-                .disabled(!allowsHerdr)
             }
-            .opacity(allowsHerdr ? 1 : 0.6)
-
-            Text("\(Self.policyKey) · \(policy.rawValue)")
-                .font(Theme.mono(10)).foregroundStyle(Theme.muted)
         }
     }
 }
@@ -416,8 +377,6 @@ private enum AntigravityEventRow {
             return ("exclamationmark.triangle", .warn, "Partial switch \(from) → #\(toSlot) (\(toEmail)) · \(warnings.first ?? "")")
         case .noSwitch(_, let reason, let detail):
             return ("checkmark.circle", .neutral, detail.map { "\(reason): \($0)" } ?? reason)
-        case .deferred(_, let reason, let pids):
-            return ("pause.circle", .warn, "\(reason) (PID \(pids.map(String.init).joined(separator: ",")))")
         case .quarantined(_, let slot, let email, let reason):
             return ("nosign", .bad, "Quarantined #\(slot) (\(email)): \(reason)")
         case .unquarantined(_, let slot, let email):

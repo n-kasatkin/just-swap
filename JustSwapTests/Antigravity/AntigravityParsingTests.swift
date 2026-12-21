@@ -90,6 +90,18 @@ struct AntigravityParsingTests {
         #expect(tp5h.resetAt == nil)
     }
 
+    @Test func preservesExhaustedQuotaWhenAnotherWindowIsUnknown() throws {
+        let data = Data("""
+        {"command":{"data":{"groups":[{"name":"Gemini","buckets":[
+          {"id":"gemini-weekly","window":"weekly"},
+          {"id":"gemini-5h","window":"5h","remaining_fraction":0}
+        ]}]}}}
+        """.utf8)
+        let usage = try AntigravityCLI.parseUsageJSON(data)
+        #expect(usage.gemini.weekly == nil)
+        #expect(usage.gemini.fiveHour?.usedPct == 100)
+    }
+
     @Test func rejectsMalformedUsageJSON() {
         #expect(throws: AntigravityError.self) {
             _ = try AntigravityCLI.parseUsageJSON(Data("{bad json".utf8))

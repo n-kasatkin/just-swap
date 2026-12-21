@@ -14,6 +14,8 @@ func createConversationDatabase(_ id: String, home: URL) throws {
     try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
 }
 
+private let agyHelp = ProcessResult(status: 0, stdout: Data(), stderr: Data("--conversation   Resume by ID".utf8))
+
 private let foregroundAgyProcess = ProcessResult(
     status: 0,
     stdout: Data(#"{"result":{"process_info":{"foreground_processes":[{"name":"agy","pid":77}]}}}"#.utf8),
@@ -75,9 +77,11 @@ struct AntigravityHerdrRestarterTests {
         try createConversationDatabase(first, home: home)
         let running = OSAllocatedUnfairLock(initialState: true)
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
                 var output = "auto mode"
                 if args == ["agent", "list"] {
@@ -161,9 +165,11 @@ struct AntigravityHerdrRestarterTests {
         let emptyListJSON = #"{"result":{"agents":[]}}"#
 
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 let listCount = recorded.record(args)
                 if args == ["agent", "list"] {
                     let payload: String
@@ -399,12 +405,14 @@ struct AntigravityHerdrRestarterTests {
         // [Approval required] even when executionMode was already set to "auto".
         let modeRecorder = HerdrListCounter()
         let modeRestarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 let count = modeRecorder.record(args)
                 if args == ["agent", "list"] {
-                    if count == 1 {
+                    if count <= 3 {
                         let live = """
                         {"result":{"agents":[
                           {"pane_id":"w1:p2","agent":"agy","status":"idle","agent_session":{"value":"conv-auto-1"}},
@@ -460,9 +468,11 @@ struct AntigravityHerdrRestarterTests {
         // An agy process still present after exit attempts cannot be resumed.
         let stuckListJSON = #"{"result":{"agents":[{"pane_id":"w1:p9","agent":"agy","status":"idle","agent_session":{"value":"conv-stuck-9"}}]}}"#
         let stuckRestarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 if args == ["agent", "list"] {
                     return ProcessResult(status: 0, stdout: Data(stuckListJSON.utf8), stderr: Data())
                 }
@@ -516,12 +526,14 @@ struct AntigravityHerdrRestarterTests {
         let tabCreateJSON = #"{"result":{"root_pane":{"pane_id":"w1:p99"}}}"#
 
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 let listCount = log.record(args)
                 if args == ["agent", "list"] {
-                    let payload = listCount == 1 ? initialWorkingJSON : (listCount == 2 ? shiftedStatusJSON : emptyJSON)
+                    let payload = listCount <= 2 ? initialWorkingJSON : (listCount == 3 ? shiftedStatusJSON : emptyJSON)
                     return ProcessResult(status: 0, stdout: Data(payload.utf8), stderr: Data())
                 }
                 if args == ["pane", "process-info", "--pane", "w1:p5"] {
@@ -560,8 +572,13 @@ struct AntigravityHerdrRestarterTests {
     @Test("Failed launch in a replacement tab retains the new pane for recovery")
     func failedLaunchRetainsRecreatedPane() async {
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    return ProcessResult(status: 0, stdout: Data(#"{"result":{"agents":[]}}"#.utf8), stderr: Data())
+                }
                 if args.prefix(2) == ["tab", "create"] {
                     let tab = #"{"result":{"root_pane":{"pane_id":"w1:p99"}}}"#
                     return ProcessResult(status: 0, stdout: Data(tab.utf8), stderr: Data())
@@ -578,6 +595,116 @@ struct AntigravityHerdrRestarterTests {
         #expect(launch.failedPanes.map(\.pane) == [replacement])
     }
 
+    @Test("Unknown agy help cannot authorize interruption of a running conversation")
+    func blocksUnsupportedResume() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("original", home: home)
+        let running = OSAllocatedUnfairLock(initialState: true)
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in
+                var output = "auto mode"
+                if args == ["--help"] {
+                    output = "  --history   Read saved sessions. No --resume available."
+                } else if args == ["agent", "list"] {
+                    output = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"working","agent_session":{"value":"original"}}]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    return foregroundAgyProcess
+                } else if args.starts(with: ["pane", "send-keys"]) {
+                    running.withLock { $0 = false }
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", status: "working")
+        #expect(await restarter.supportsExactResume() == false)
+        let result = await restarter.stopAgyPanes([pane], allowInterruptWorking: true)
+        #expect(result.blockedPanes.map(\.pane) == [pane])
+        #expect(running.withLock { $0 })
+    }
+
+    @Test("An exact conversation survives the disappearance of its entire Herdr workspace")
+    func restoresMissingWorkspace() async {
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                let data: String
+                if args == ["--help"] {
+                    data = "  --continue    Most recent\n  -r, --resume    Resume by ID"
+                } else if args == ["agent", "list"] {
+                    data = #"{"result":{"agents":[]}}"#
+                } else if args.starts(with: ["agent", "start"]), args.contains("wG:p10") {
+                    let error = #"{"error":{"code":"agent_pane_not_found","message":"agent target pane wG:p10 not found"}}"#
+                    return ProcessResult(status: 1, stdout: Data(error.utf8), stderr: Data())
+                } else if args.starts(with: ["tab", "create"]) {
+                    let error = #"{"error":{"code":"workspace_not_found"}}"#
+                    return ProcessResult(status: 1, stdout: Data(), stderr: Data(error.utf8))
+                } else if args.starts(with: ["workspace", "create"]), args.contains("/tmp/work") {
+                    data = #"{"result":{"root_pane":{"pane_id":"wH:p1"}}}"#
+                } else if args.starts(with: ["agent", "start"]), args.contains("wH:p1"),
+                          args.contains("--resume=original") {
+                    data = "{}"
+                } else {
+                    return ProcessResult(status: 1, stdout: Data(), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data(data.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let pane = AntigravityHerdrPane(paneID: "wG:p10", conversationID: "original", cwd: "/tmp/work", workspaceID: "wG")
+        let result = await restarter.launchAgyPanes([pane])
+        #expect(result.restartedPanes.map(\.paneID) == ["wH:p1"])
+        #expect(result.restartedPanes.first?.conversationID == "original")
+    }
+
+    @Test("A manual restart or in-process conversation change leaves the new session running", arguments: [false, true])
+    func protectsManualRestartBeforeInterrupt(sameProcess: Bool) async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("original", home: home)
+        let pid = OSAllocatedUnfairLock(initialState: 77)
+        let conversation = OSAllocatedUnfairLock(initialState: "original")
+        var restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                let data: String
+                if args == ["agent", "list"] {
+                    let id = conversation.withLock { $0 }
+                    data = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"working","agent_session":{"value":"\#(id)"}}]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    let current = pid.withLock { $0 }
+                    data = #"{"result":{"process_info":{"foreground_processes":[{"name":"agy","pid":\#(current)}]}}}"#
+                } else {
+                    if args.starts(with: ["pane", "send-keys"]) { pid.withLock { $0 = 0 } }
+                    data = "auto mode"
+                }
+                return ProcessResult(status: 0, stdout: Data(data.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        restarter.processIdentity = { _ in .running(path: "/bin/agy", seconds: 100, microseconds: 1) }
+        restarter.sendSignal = { _, _ in pid.withLock { $0 = 0 }; return true }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", pid: 77, status: "working")
+        let result = await restarter.stopAgyPanes([pane], allowInterruptWorking: true, shouldEscalate: {
+            if sameProcess {
+                conversation.withLock { $0 = "replacement" }
+            } else {
+                pid.withLock { if $0 == 77 { $0 = 88 } }
+            }
+            return true
+        })
+        #expect(result.blockedPanes.map(\.pane.paneID) == ["p1"])
+        #expect(pid.withLock { $0 } == (sameProcess ? 77 : 88))
+    }
+
     @Test("A slow agy exit leaves the original shell available for resume")
     func resumesInOriginalPaneAfterSlowExit() async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -592,6 +719,7 @@ struct AntigravityHerdrRestarterTests {
             }
 
             func run(_ args: [String]) -> ProcessResult {
+                if args == ["--help"] { return agyHelp }
                 let exited = (elapsed ?? .zero) >= .milliseconds(5240)
                 let output: String
                 if args == ["agent", "list"] {
@@ -613,6 +741,7 @@ struct AntigravityHerdrRestarterTests {
 
         let terminal = Terminal()
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in await terminal.run(args) },
@@ -636,9 +765,11 @@ struct AntigravityHerdrRestarterTests {
         }
         let session = OSAllocatedUnfairLock(initialState: Session())
         var restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
                 if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
                 let output: String
                 if args == ["agent", "list"] {
@@ -699,6 +830,7 @@ struct AntigravityHerdrRestarterTests {
             var running = true
 
             func run(_ args: [String]) -> ProcessResult {
+                if args == ["--help"] { return agyHelp }
                 let output: String
                 if args == ["agent", "list"] {
                     output = running ? """
@@ -723,6 +855,7 @@ struct AntigravityHerdrRestarterTests {
         }
         let sessions = Sessions()
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
             commandRunner: { _, args, _ in await sessions.run(args) },
             sleepHandler: { _ in }

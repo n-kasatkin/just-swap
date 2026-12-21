@@ -32,7 +32,7 @@ struct AntigravitySubagentTrackerTests {
             func dropReportedID() { reportedID = "" }
 
             func run(_ args: [String], presence: String) -> ProcessResult {
-                var output = "{}"
+                var output = args == ["--help"] ? "--conversation   Resume by ID" : "{}"
                 if args == ["agent", "list"] {
                     let id = reportedID
                     output = running
@@ -52,6 +52,7 @@ struct AntigravitySubagentTrackerTests {
         let session = Session(nested)
         let presence = "p42\nn\(home.path)/.gemini/antigravity-cli/presence/\(parent).lock\n"
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
             commandRunner: { _, args, _ in await session.run(args, presence: presence) },
@@ -99,10 +100,11 @@ struct AntigravitySubagentTrackerTests {
         try link(child, to: UUID().uuidString, home: home)
         let agents = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"\#(child)"}}]}}"#
         let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
             homeDirectory: home,
             binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
             commandRunner: { _, args, _ in
-                let output = args == ["agent", "list"] ? agents : "{}"
+                let output = args == ["agent", "list"] ? agents : "--conversation   Resume by ID"
                 return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
             },
             sleepHandler: { _ in }

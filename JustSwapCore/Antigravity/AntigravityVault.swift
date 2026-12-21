@@ -690,7 +690,8 @@ public actor AntigravityVault {
         force: Bool = false,
         trigger: String? = nil,
         recordHistory: Bool = true,
-        expectedEmail: String? = nil
+        expectedEmail: String? = nil,
+        expectedSourceEmail: String? = nil
     ) async throws -> AntigravitySwitchResult {
         try await withFileLock {
             _ = try await recoverInterruptedProbeUnlocked()
@@ -709,6 +710,13 @@ public actor AntigravityVault {
             }
             let originalLive = try await keychain.read(service: liveKeychainService, account: liveKeychainAccount)
 
+            let live = originalLive.flatMap { try? AntigravityCredentialPayload.decode(raw: $0) }
+            if let expectedSourceEmail {
+                guard outgoing?.email == expectedSourceEmail, live?.canonicalEmail == expectedSourceEmail.lowercased() else {
+                    throw AntigravityError.accountMismatch(expected: expectedSourceEmail, actual: live?.email ?? "unknown")
+                }
+            }
+
             var warnings: [String] = []
             var stashedID: String?
 
@@ -719,11 +727,14 @@ public actor AntigravityVault {
 
             do {
                 if let originalLive {
-                    if let decodedLive = try? AntigravityCredentialPayload.decode(raw: originalLive) {
-                        if let outgoing, outgoing.email.lowercased() == decodedLive.canonicalEmail {
+                    if let decodedLive = live {
+                        if let owner = state.accounts.first(where: {
+                            ($0.number == state.activeAccountNumber || $0.number == target.number)
+                                && $0.email.lowercased() == decodedLive.canonicalEmail
+                        }) {
                             // Write back fresher rotated token to outgoing backup.
-                            let outKey = AntigravityLiveSlot.backupAccount(slot: outgoing.number, email: outgoing.email)
-                            let outPrevKey = AntigravityLiveSlot.previousBackupAccount(slot: outgoing.number, email: outgoing.email)
+                            let outKey = AntigravityLiveSlot.backupAccount(slot: owner.number, email: owner.email)
+                            let outPrevKey = AntigravityLiveSlot.previousBackupAccount(slot: owner.number, email: owner.email)
                             let previousBackup = try await keychain.read(service: AntigravityLiveSlot.backupService, account: outKey)
                             outgoingBackupRollback = (account: outKey, previousValue: previousBackup)
                             if let previousBackup {
@@ -734,11 +745,11 @@ public actor AntigravityVault {
                                 account: outKey,
                                 value: decodedLive.encodedForKeychain()
                             )
-                            if let outIdx = state.accounts.firstIndex(where: { $0.number == outgoing.number }) {
+                            if let outIdx = state.accounts.firstIndex(where: { $0.number == owner.number }) {
                                 state.accounts[outIdx].loginExpiresAt = decodedLive.expiryDate
                                 state.accounts[outIdx].lastFingerprint = decodedLive.refreshTokenFingerprint
                             }
-                            if outgoing.number == target.number {
+                            if owner.number == target.number {
                                 // Live Keychain already holds the fresher token for this slot;
                                 // keep it intact rather than overwriting with the pre-read backup.
                                 skipLiveKeychainWrite = true
@@ -774,6 +785,16 @@ public actor AntigravityVault {
                         value: targetPayload.encodedForKeychain()
                     )
                     wroteLiveKeychain = true
+                }
+
+                guard let confirmed = try await keychain.read(service: liveKeychainService, account: liveKeychainAccount) else {
+                    throw AntigravityError.noLiveCredential
+                }
+                let actual = try AntigravityCredentialPayload.decode(raw: confirmed)
+                guard actual.canonicalEmail == target.email.lowercased() else {
+                    // Another login won the race. Never roll it back over the user's choice.
+                    wroteLiveKeychain = false
+                    throw AntigravityError.accountMismatch(expected: target.email, actual: actual.email)
                 }
 
                 // Commit updated active slot to accounts.json.

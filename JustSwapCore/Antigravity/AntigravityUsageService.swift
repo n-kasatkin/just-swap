@@ -702,9 +702,6 @@ public actor AntigravityUsageService {
                 now: finishedNow
             )
             await logUsageLine(email: target.email, usage: enriched)
-        } catch AntigravityError.liveProcessDeferred(let pids) {
-            await store.releaseLease(email: target.email, owner: leaseOwner)
-            throw AntigravityError.liveProcessDeferred(pids: pids)
         } catch {
             await store.releaseLease(email: target.email, owner: leaseOwner)
             let finishedNow = now()

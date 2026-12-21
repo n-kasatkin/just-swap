@@ -140,6 +140,7 @@ public struct AntigravityHerdrRestartResult: Sendable, Equatable {
 
 public protocol AntigravityHerdrRestarting: Sendable {
     func inspectAgyPanes() async -> AntigravityHerdrInspection
+    func supportsExactResume() async -> Bool
     func backgroundWork(in pane: AntigravityHerdrPane) async -> (schedules: [AntigravitySchedule], blockReason: String?)
     func hasReplacement(for schedule: AntigravitySchedule) async throws -> Bool
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
@@ -156,6 +157,8 @@ public protocol AntigravityHerdrRestarting: Sendable {
 }
 
 public extension AntigravityHerdrRestarting {
+    func supportsExactResume() async -> Bool { true }
+
     func stopAgyPanes(
         _ panes: [AntigravityHerdrPane],
         allowInterruptWorking: Bool
@@ -180,6 +183,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     public typealias BinaryResolver = @Sendable () -> URL?
 
     private let binaryResolver: BinaryResolver
+    private let agy: AntigravityCLI
     private let cliDirectory: URL
     private let commandRunner: CommandRunner
     private let sleepHandler: SleepHandler
@@ -226,6 +230,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         commandTimeout: TimeInterval = 5.0
     ) {
         let env = Self.makeEnvironment(from: environment, homeDirectory: homeDirectory)
+        agy = AntigravityCLI(environment: environment, homeDirectory: homeDirectory)
         cliDirectory = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
         if let binaryResolver {
             self.binaryResolver = binaryResolver
@@ -322,7 +327,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 return ([], unverifiable)
             }
         }
-        let reason = hasOtherWork ? "Waiting for background commands in Herdr pane \(pane.paneID)" : nil
+        let reason = hasOtherWork ? "Background commands are still running in Herdr pane \(pane.paneID)" : nil
         return (schedules, reason)
     }
 
@@ -372,8 +377,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     /// Stops targeted Herdr `agy` panes and captures their execution mode and preserved CLI flags.
     /// When `allowInterruptWorking` is `false`, only verified-idle panes without pending input or
-    /// approval prompts are eligible. When `allowInterruptWorking` is `true` (emergency quota
-    /// interrupts only), working panes with an exact conversation ID are also eligible.
+    /// approval prompts are eligible. When enabled, working panes with an exact
+    /// conversation ID are also eligible.
     public func stopAgyPanes(
         _ panes: [AntigravityHerdrPane],
         allowInterruptWorking: Bool = false
@@ -404,6 +409,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 blockedPanes: panes.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
                 warnings: [reason]
             )
+        }
+        guard await resumeFlag() != nil else {
+            let reason = "This agy version does not advertise an exact conversation resume option"
+            return .init(blockedPanes: panes.map { .init(pane: $0, reason: reason) }, warnings: [reason])
         }
 
         var candidates: [AntigravityHerdrPane] = []
@@ -485,6 +494,12 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     identities[candidate.paneID] = identity
                 }
             }
+            if shouldEscalate != nil, identities[candidate.paneID] == nil {
+                let reason = "Cannot verify agy process identity in Herdr pane \(pane.paneID)"
+                blocked.append(.init(pane: candidate, reason: reason))
+                warnings.append(reason)
+                continue
+            }
             if !process.flags.isEmpty {
                 candidate.extraArgs = process.flags
             }
@@ -509,9 +524,32 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             )
         }
 
+        // Inspect the foreground process last. An earlier pane's checks may have taken
+        // long enough for the user to reopen this same conversation in a new process.
+        func stillOriginal(_ pane: AntigravityHerdrPane) async -> Bool {
+            if let shouldEscalate, !(await shouldEscalate()) { return false }
+            guard !Task.isCancelled, let pid = pane.pid,
+                  let current = await listAgyPanes(using: herdr),
+                  let live = current.first(where: { $0.paneID == pane.paneID }),
+                  live.conversationID == pane.conversationID,
+                  live.pid == nil || live.pid == pid,
+                  Self.canEscalate(live, allowInterruptWorking: allowInterruptWorking),
+                  await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: shouldEscalate != nil)?.approvalPending == false,
+                  await readPaneProcess(pane, using: herdr)?.pid == pid, !Task.isCancelled else { return false }
+            if let identity = identities[pane.paneID] { return processIdentity(pid) == identity }
+            return shouldEscalate == nil
+        }
+
         var eligible: [AntigravityHerdrPane] = []
         for pane in candidates {
             if let reason = backgroundWorkBlockReason([pane], beforeStop: true) {
+                blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
+                warnings.append(reason)
+                if requireAll { break }
+                continue
+            }
+            guard await stillOriginal(pane) else {
+                let reason = "Switch cancelled or agy changed in Herdr pane \(pane.paneID)"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 if requireAll { break }
@@ -525,19 +563,17 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
         // A second interrupt confirms exit only while the same agy session is still foreground.
         var protectedIDs = Set<String>()
-        if let current = await listAgyPanes(using: herdr) {
-            for pane in eligible {
-                guard current.contains(where: {
-                    $0.paneID == pane.paneID && $0.conversationID == pane.conversationID
-                        && ($0.pid == nil || $0.pid == pane.pid)
-                }), await readPaneProcess(pane, using: herdr) != nil else { continue }
-                if let reason = backgroundWorkBlockReason([pane]) {
-                    warnings.append(reason)
-                    protectedIDs.insert(pane.paneID)
-                    continue
-                }
-                _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
+        for pane in eligible {
+            if let reason = backgroundWorkBlockReason([pane]) {
+                warnings.append(reason)
+                protectedIDs.insert(pane.paneID)
+                continue
             }
+            guard await stillOriginal(pane) else {
+                protectedIDs.insert(pane.paneID)
+                continue
+            }
+            _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
         }
         await sleepHandler(exitDelay)
 
@@ -620,6 +656,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     public func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult {
         guard !panes.isEmpty else { return AntigravityHerdrRestartResult() }
         guard let herdr = binaryResolver() else { return Self.unavailable(panes) }
+        guard let flag = await resumeFlag() else {
+            let reason = "This agy version does not advertise an exact conversation resume option"
+            return .init(blockedPanes: panes.map { .init(pane: $0, reason: reason) }, warnings: [reason])
+        }
         var restarted: [AntigravityHerdrPane] = []
         var failed: [AntigravityHerdrPaneFailure] = []
         var blocked: [AntigravityHerdrPaneFailure] = []
@@ -628,7 +668,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             guard let args = Self.resumeArguments(
                 conversationID: pane.conversationID,
                 executionMode: pane.executionMode,
-                extraArgs: pane.extraArgs
+                extraArgs: pane.extraArgs,
+                flag: flag
             ) else {
                 let reason = "Herdr pane \(pane.paneID) is missing an exact conversation ID"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
@@ -636,34 +677,16 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
             do {
-                // Herdr checks that the shell is in the foreground and waits for agent readiness.
-                let name = "agy-" + UUID().uuidString.prefix(8).lowercased()
-                let start = ["agent", "start", name, "--kind", "agy", "--pane", pane.paneID, "--"]
-                let res = try await commandRunner(herdr, start + args, max(commandTimeout, 35))
-                if res.status == 0 {
-                    restarted.append(pane)
-                } else if Self.isPaneNotFoundError(res),
-                          let newPaneID = await recreatePane(for: pane, using: herdr) {
-                    let oldPaneID = pane.paneID
-                    pane.paneID = newPaneID
+                var res = try await start(pane, args: args, using: herdr)
+                if res.status != 0, Self.isPaneNotFoundError(res) {
+                    pane.paneID = try await recreatePane(for: pane, using: herdr)
                     await sleepHandler(fallbackExitDelay)
-                    let retryName = "agy-" + UUID().uuidString.prefix(8).lowercased()
-                    let retryStart = ["agent", "start", retryName, "--kind", "agy", "--pane", newPaneID, "--"]
-                    let retryRes = try await commandRunner(herdr, retryStart + args, max(commandTimeout, 35))
-                    if retryRes.status == 0 {
-                        restarted.append(pane)
-                    } else {
-                        let detail = Self.extractErrorMessage(retryRes)
-                        let msg = "Failed to resume agy in recreated Herdr pane \(newPaneID) (was \(oldPaneID)): \(detail)"
-                        failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
-                        warnings.append(msg)
-                    }
-                } else {
-                    let detail = Self.extractErrorMessage(res)
-                    let msg = "Failed to resume agy in Herdr pane \(pane.paneID): \(detail)"
-                    failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
-                    warnings.append(msg)
+                    res = try await start(pane, args: args, using: herdr)
                 }
+                guard res.status == 0 else {
+                    throw AntigravityError.cliFailed(status: res.status, message: Self.extractErrorMessage(res))
+                }
+                restarted.append(pane)
             } catch {
                 let msg = "Failed to resume agy in Herdr pane \(pane.paneID): \(error.localizedDescription)"
                 failed.append(AntigravityHerdrPaneFailure(pane: pane, reason: msg))
@@ -1081,25 +1104,53 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return panes
     }
 
-    private func recreatePane(for pane: AntigravityHerdrPane, using herdr: URL) async -> String? {
-        var createArgs = ["tab", "create", "--no-focus"]
-        if let ws = pane.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
-            createArgs += ["--workspace", ws]
+    private func start(_ pane: AntigravityHerdrPane, args: [String], using herdr: URL) async throws -> ProcessResult {
+        guard let live = await listAgyPanes(using: herdr),
+              !live.contains(where: { $0.paneID == pane.paneID || $0.conversationID == pane.conversationID }) else {
+            throw AntigravityError.cliLaunch("Cannot confirm that the previous session is closed")
         }
+        // Herdr checks that the shell is in the foreground and waits for agent readiness.
+        let name = "agy-" + UUID().uuidString.prefix(8).lowercased()
+        let start = ["agent", "start", name, "--kind", "agy", "--pane", pane.paneID, "--"]
+        return try await commandRunner(herdr, start + args, max(commandTimeout, 35))
+    }
+
+    private func recreatePane(for pane: AntigravityHerdrPane, using herdr: URL) async throws -> String {
+        var options = ["--no-focus"]
         if let cwd = pane.cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
-            createArgs += ["--cwd", cwd]
+            options += ["--cwd", cwd]
         }
         if let label = pane.tabLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            createArgs += ["--label", label]
+            options += ["--label", label]
         }
-        guard let res = try? await commandRunner(herdr, createArgs, max(commandTimeout, 10)),
-              res.status == 0 else {
-            return nil
+        var createArgs = ["tab", "create"] + options
+        if let ws = pane.workspaceID, !ws.isEmpty { createArgs += ["--workspace", ws] }
+        var res = try await commandRunner(herdr, createArgs, max(commandTimeout, 10))
+        // A closed last pane can remove the workspace too. Never retry ambiguous creation failures.
+        if res.status != 0, Self.errorField("code", in: res) == "workspace_not_found" {
+            res = try await commandRunner(herdr, ["workspace", "create"] + options, max(commandTimeout, 10))
         }
-        return Self.parseCreatedPaneID(from: res.stdout)
+        guard res.status == 0 else {
+            throw AntigravityError.cliFailed(status: res.status, message: "Cannot recreate tab: " + Self.extractErrorMessage(res))
+        }
+        guard let id = Self.parseCreatedPaneID(from: res.stdout) else {
+            throw AntigravityError.cliLaunch("Herdr did not return a replacement pane ID")
+        }
+        return id
+    }
+
+    private static func errorField(_ key: String, in result: ProcessResult) -> String? {
+        for data in [result.stderr, result.stdout] where !data.isEmpty {
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let error = root["error"] as? [String: Any], let value = error[key] as? String { return value }
+        }
+        return nil
     }
 
     private static func isPaneNotFoundError(_ result: ProcessResult) -> Bool {
+        if let code = errorField("code", in: result) {
+            return code == "agent_pane_not_found" || code == "pane_not_found" || code == "workspace_not_found"
+        }
         let combined = (result.stderrText + "\n" + String(decoding: result.stdout, as: UTF8.self)).lowercased()
         return combined.contains("agent_pane_not_found")
             || combined.contains("pane_not_found")
@@ -1289,15 +1340,34 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return tokens
     }
 
+    public func supportsExactResume() async -> Bool {
+        await resumeFlag() != nil
+    }
+
+    private func resumeFlag() async -> String? {
+        guard let exe = try? agy.resolveExecutable(),
+              let result = try? await commandRunner(exe, ["--help"], min(commandTimeout, 2)),
+              result.status == 0 else { return nil }
+
+        // Accept aliases in option declarations, never flags mentioned only in descriptions.
+        let help = result.stderrText + "\n" + String(decoding: result.stdout, as: UTF8.self)
+        let options = help.split(whereSeparator: \.isNewline).flatMap { line in
+            line.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "=" })
+                .prefix { $0.hasPrefix("-") }
+        }
+        return ["--conversation", "--resume", "-r"].first { options.contains(Substring($0)) }
+    }
+
     static func resumeArguments(
         conversationID: String?,
         executionMode: String? = nil,
-        extraArgs: [String] = []
+        extraArgs: [String] = [],
+        flag: String = "--conversation"
     ) -> [String]? {
         guard let raw = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        var args = ["--conversation=\(raw)"]
+        var args = flag == "-r" ? [flag, raw] : ["\(flag)=\(raw)"]
         switch executionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case let mode? where ["auto", "accept-edits", "plan"].contains(mode):
             args += ["--mode", mode]
@@ -1328,6 +1398,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     }
 
     private static func extractErrorMessage(_ result: ProcessResult) -> String {
+        if let message = errorField("message", in: result) { return message }
         let stderr = result.stderrText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }

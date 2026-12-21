@@ -184,8 +184,7 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         return try Self.parseUsageJSON(result.stdout, now: Date())
     }
 
-    /// Builds an isolated environment that forces `agy` to use file-based token storage
-    /// under `home` instead of macOS Keychain and blocks any browser launch attempt.
+    /// Request file-backed credentials in a private home and block browser launches.
     public static func isolatedProbeEnvironment(
         home: URL,
         nobrowserDir: URL,
@@ -193,6 +192,8 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
     ) -> [String: String] {
         var env = base
         env["HOME"] = home.path
+        // Recent versions can reuse an unlocked Keychain even over SSH.
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
         env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 0"
         env["BROWSER"] = "/usr/bin/false"
         let existingPath = env["PATH"] ?? ""
@@ -597,7 +598,7 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         var name: String?
         var description: String?
         var window: String
-        var remainingFraction: Double
+        var remainingFraction: Double?
         var resetTime: String?
 
         enum CodingKeys: String, CodingKey {
@@ -637,11 +638,13 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         for group in groups {
             let groupKind = classifyGroup(group)
             for raw in group.buckets {
+                // agy omits the fraction when quota is unknown. A reported zero is exhausted.
+                guard let remaining = raw.remainingFraction else { continue }
                 let bucket = AntigravityQuotaBucket(
                     id: raw.id,
                     name: raw.name,
                     window: normalizeWindow(raw.window),
-                    remainingFraction: raw.remainingFraction,
+                    remainingFraction: remaining,
                     resetAt: raw.resetTime.flatMap(AntigravityISO8601.parse)
                 )
                 let targetKind = classifyBucket(raw, fallback: groupKind)

@@ -157,7 +157,6 @@ public actor AntigravityAutoSwitchEngine {
     private var automaticEnabled = true
     private var evaluationInFlight = false
     private var watchdogEvictedAtBySlot: [Int: Date] = [:]
-    private var pendingLeftContext: (fromSlot: Int, rawHeadroom: Double?)?
     private var loopTask: Task<Void, Never>?
     private var sleepTask: Task<Void, Never>?
     private var sleepContinuation: CheckedContinuation<Void, Never>?
@@ -239,59 +238,29 @@ public actor AntigravityAutoSwitchEngine {
         automaticEnabled = false
         loopTask?.cancel()
         loopTask = nil
-        pendingLeftContext = nil
         wake()
         if cancelPending {
             await coordinator.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
         }
     }
 
-    /// Reconciles any pending switch through the coordinator and, if a deferred automatic
-    /// switch commits, updates/persists cooldown and anti-flap state and publishes `.switched`.
+    public func switchManually(toSlot slot: Int, expectedEmail: String?) async -> AntigravitySwitchOutcome {
+        let outcome = await coordinator.requestSwitch(toSlot: slot, source: .manual, expectedEmail: expectedEmail)
+        switch outcome {
+        case .switched, .noChange(reason: "already-active"):
+            // A quota error from the previous account must not evict the new one.
+            lastWatchdogEventDate = max(lastWatchdogEventDate, now().addingTimeInterval(0.001))
+        default: break
+        }
+        return outcome
+    }
+
     @discardableResult
     public func reconcilePendingSwitch() async -> AntigravitySwitchOutcome? {
         guard !evaluationInFlight else { return nil }
         evaluationInFlight = true
         defer { evaluationInFlight = false }
-
-        // A restored decision has no live quota re-selection closure.
-        if await coordinator.needsAutomaticRevalidation {
-            return await evaluateTick(skipRefresh: false).outcome
-        }
-        let outcome = await coordinator.reconcileAndProcessPending()
-        guard case .switched(let coordinated) = outcome else {
-            return outcome
-        }
-        guard case .automatic(let trigger) = coordinated.source else {
-            pendingLeftContext = nil
-            return outcome
-        }
-
-        let switchNow = now()
-        let leftSlot = coordinated.switchResult.fromSlot ?? pendingLeftContext?.fromSlot
-        var leftRawHeadroom: Double?
-        if let pendingLeftContext, pendingLeftContext.fromSlot == leftSlot {
-            leftRawHeadroom = pendingLeftContext.rawHeadroom
-        }
-        if leftRawHeadroom == nil,
-           let fromEmail = coordinated.switchResult.fromEmail,
-           let settings = try? await vault.loadSettings()
-        {
-            let entry = await usageService.store.entry(for: fromEmail)
-            if let usage = entry.decisionUsage(now: switchNow) ?? entry.lastGood {
-                leftRawHeadroom = AntigravitySwitchMath.rawHeadroom(for: usage, pool: settings.pool)
-            }
-        }
-        pendingLeftContext = nil
-
-        _ = await recordAutomaticSwitch(
-            coordinated: coordinated,
-            trigger: trigger,
-            timestamp: switchNow,
-            leftSlot: leftSlot,
-            leftRawHeadroom: leftRawHeadroom
-        )
-        return outcome
+        return await coordinator.reconcileAndProcessPending()
     }
 
     private func canEvaluateAutomaticSwitch() async -> Bool {
@@ -313,7 +282,8 @@ public actor AntigravityAutoSwitchEngine {
         defer { evaluationInFlight = false }
 
         let checkNow = overrideNow ?? now()
-        guard await canEvaluateAutomaticSwitch(), !cli.runningAgyPIDs().isEmpty else { return nil }
+        let initialPIDs = Set(cli.runningAgyPIDs())
+        guard await canEvaluateAutomaticSwitch(), !initialPIDs.isEmpty else { return nil }
 
         guard let signal = detectExhaustion(lastWatchdogEventDate, checkNow),
               signal.detectedAt >= lastWatchdogEventDate else {
@@ -326,6 +296,7 @@ public actor AntigravityAutoSwitchEngine {
             max(signal.detectedAt, checkNow).addingTimeInterval(0.001)
         )
 
+        let watermark = lastWatchdogEventDate
         let settings = (try? await vault.loadSettings()) ?? .defaults
         guard var roster = try? await usageService.listAccounts(),
               let initialActive = roster.activeAccount else {
@@ -333,7 +304,13 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         // Force-refresh active slot and refresh due/eligible candidates via isolated probing.
-        _ = try? await usageService.refreshSlot(initialActive.number, force: true)
+        // Old terminals can still report 429s after a manual switch.
+        guard let current = try? await usageService.refreshSlot(initialActive.number, force: true),
+              current.email == initialActive.email, current.usageError == nil, let usage = current.usage,
+              AntigravitySwitchMath.bindingBucket(
+                for: usage, pool: settings.pool, threshold: current.threshold ?? settings.threshold,
+                weeklyThreshold: settings.weeklyThreshold, scale: settings.threshold
+              )?.over == true else { return nil }
         for acct in roster.accounts where acct.number != initialActive.number
             && acct.isEnabled
             && acct.quarantine == nil
@@ -345,7 +322,7 @@ public actor AntigravityAutoSwitchEngine {
         }
         roster = (try? await usageService.listAccounts()) ?? roster
 
-        guard let active = roster.activeAccount, active.number == initialActive.number else {
+        guard let active = roster.activeAccount, active.number == initialActive.number, active.email == initialActive.email else {
             return nil
         }
 
@@ -456,16 +433,17 @@ public actor AntigravityAutoSwitchEngine {
             level: "INFO",
             message: "Quota exhaustion detected (\(signal.reason)); requesting emergency switch to slot \(target.account.number)"
         )
-        guard await canEvaluateAutomaticSwitch() else { return nil }
+        guard await canEvaluateAutomaticSwitch(), watermark == lastWatchdogEventDate,
+              Set(cli.runningAgyPIDs()) == initialPIDs else { return nil }
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
             source: .automatic(trigger: "quota-exhausted"),
-            emergencyQuotaInterrupt: true
+            expectedEmail: target.account.email,
+            expectedSourceEmail: active.email
         )
 
         switch outcome {
         case .switched(let coordinated):
-            pendingLeftContext = nil
             _ = await recordAutomaticSwitch(
                 coordinated: coordinated,
                 trigger: "quota-exhausted",
@@ -473,29 +451,19 @@ public actor AntigravityAutoSwitchEngine {
                 leftSlot: active.number,
                 leftRawHeadroom: activeRawHeadroom
             )
-        case .deferred(let reason, let runningPIDs, _):
-            pendingLeftContext = (fromSlot: active.number, rawHeadroom: activeRawHeadroom)
-            _ = await publish(.deferred(
-                timestamp: checkNow,
-                reason: reason,
-                runningPIDs: runningPIDs
-            ))
         case .supersededByManual:
-            pendingLeftContext = nil
             _ = await publish(.noSwitch(
                 timestamp: checkNow,
                 reason: "manual-pending",
                 detail: "Manual switch is pending"
             ))
         case .noChange(let reason):
-            pendingLeftContext = nil
             _ = await publish(.noSwitch(
                 timestamp: checkNow,
                 reason: reason,
                 detail: nil
             ))
         case .failed(let message):
-            pendingLeftContext = nil
             _ = await publish(.error(timestamp: now(), message: message))
         }
 
@@ -551,7 +519,7 @@ public actor AntigravityAutoSwitchEngine {
     /// 1. Optional Keychain drift guard (`guardKeychainDrift`)
     /// 2. Refresh due usage readings (unless `skipRefresh` is true)
     /// 3. Evaluate strategy (`best`, `weekly-first`, `consume-first`, `priority-consume-first`)
-    /// 4. Enforce anti-flap (cooldown, hysteresis, no-return bar, all-above raw headroom) & live-process policy
+    /// 4. Enforce anti-flap (cooldown, hysteresis, no-return bar, all-above raw headroom)
     /// 5. Execute transactional switch if warranted and persist `autoswitch_state.json`.
     @discardableResult
     public func runTickOnce(skipRefresh: Bool = false) async -> [AntigravityAutoEvent] {
@@ -574,10 +542,9 @@ public actor AntigravityAutoSwitchEngine {
             return (emitted, .failed(error.localizedDescription))
         }
 
-        // 1. Keychain drift guard (never overwrite live Keychain while agy sessions are active).
+        // A manual login can happen between stopping agy and reopening it.
         if settings.guardKeychainDrift {
-            let canReassert = cli.runningAgyPIDs().isEmpty
-            if let drift = try? await vault.checkAndGuardKeychainDrift(reassert: canReassert),
+            if let drift = try? await vault.checkAndGuardKeychainDrift(),
                drift.drifted,
                let expectedSlot = drift.expectedSlot,
                let expectedEmail = drift.expectedEmail
@@ -589,14 +556,17 @@ public actor AntigravityAutoSwitchEngine {
                     actualEmail: drift.actualEmail,
                     reasserted: drift.reasserted
                 )))
+                return (emitted, nil)
             }
         }
 
         // 2. Load roster and optionally refresh due slots.
+        let initialPIDs = Set(cli.runningAgyPIDs())
         var roster: AntigravityRoster
         do {
             roster = try await usageService.listAccounts()
             if !skipRefresh {
+                let sourceEmail = roster.activeAccount?.email
                 if let active = roster.activeAccount {
                     _ = try? await usageService.refreshSlot(active.number, force: false)
                 }
@@ -604,6 +574,7 @@ public actor AntigravityAutoSwitchEngine {
                     _ = try? await usageService.refreshSlot(acct.number, force: false)
                 }
                 roster = try await usageService.listAccounts()
+                guard roster.activeAccount?.email == sourceEmail else { return (emitted, nil) }
             }
         } catch {
             emitted.append(await publish(.error(timestamp: now(), message: error.localizedDescription)))
@@ -707,17 +678,7 @@ public actor AntigravityAutoSwitchEngine {
                 && item.account.hasStoredCredential
                 && item.account.health(for: pool).verificationURL == nil
         }
-        // Eligible for isolated probing, including verification-flagged slots whose retryAt is due.
-        @Sendable func probeable(_ item: EvaluatedSlot) -> Bool {
-            item.account.number != active.number
-                && item.account.isEnabled
-                && item.account.quarantine == nil
-                && item.account.hasStoredCredential
-                && (item.account.health(for: pool).verificationURL == nil
-                    || (item.account.usageRetryAt ?? .distantPast) <= tickNow)
-        }
         let peers = evaluatedAll.filter(eligible)
-        let probeablePeers = evaluatedAll.filter(probeable)
         let candidates = peers.filter { $0.binding != nil && $0.account.usageError == nil }
 
         // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
@@ -755,7 +716,6 @@ public actor AntigravityAutoSwitchEngine {
         let leavesBeforeLine = (strategy == "consume-first" || strategy == "priority-consume-first")
 
         if !isEmergency && !activeOverLine && !leavesBeforeLine {
-            pendingLeftContext = nil
             await coordinator.cancelPendingAutomaticSwitch(reason: "Active slot is below threshold")
             if let b = evaluatedActive.binding {
                 emitted.append(await publish(.noSwitch(
@@ -984,16 +944,7 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         let (chosen, noSwitchReason) = choose(candidates)
-        // A stale peer can trigger preparation, but never authorize a Keychain switch.
-        let prepare = !skipRefresh && settings.liveProcessPolicy == .smartSwitch
-            && settings.restartHerdrSessions && !roster.runningAgyPIDs.isEmpty
-            && (isEmergency || activeOverLine)
-        let stale = probeablePeers.first {
-            ($0.binding == nil || $0.account.usageError != nil) && ($0.account.usageRetryAt ?? .distantPast) <= tickNow
-                && tickNow.timeIntervalSince($0.account.lastAttemptAt ?? .distantPast) >= 300
-        }
-        guard let target = chosen ?? (prepare ? stale : nil) else {
-            pendingLeftContext = nil
+        guard let target = chosen else {
             await coordinator.cancelPendingAutomaticSwitch(reason: noSwitchReason ?? "no-candidate")
             let allExhausted = activeExhausted
                 && candidates.count == evaluatedAll.count - 1
@@ -1013,44 +964,18 @@ public actor AntigravityAutoSwitchEngine {
             return (emitted, nil)
         }
 
-        // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
-        let reselect: (@Sendable () async throws -> Int?)?
-        if prepare {
-            reselect = { [usageService, vault] in
-                guard try await vault.loadSettings() == settings else { return nil }
-                let before = try await usageService.listAccounts()
-                guard before.activeAccount?.email == active.email else { return nil }
-                if !activeQuarantined {
-                    _ = try? await usageService.refreshSlot(active.number, force: false)
-                    guard let current = try await usageService.listAccounts().activeAccount,
-                          current.email == active.email,
-                          evaluate(current).binding?.over == true || (activeUnhealthyFailover && current.usage == nil)
-                    else { return nil }
-                }
-                for peer in before.accounts.map(evaluate).filter(probeable) {
-                    try Task.checkCancellation()
-                    if let retry = peer.account.usageRetryAt, retry > tickNow { continue }
-                    _ = try? await usageService.refreshSlot(peer.account.number, force: false)
-                }
-                let fresh = try await usageService.listAccounts()
-                guard fresh.activeAccount?.email == active.email else { return nil }
-                let available = fresh.accounts.map(evaluate).filter {
-                    eligible($0) && $0.binding != nil && $0.account.usageError == nil
-                }
-                return choose(available).0?.account.number
-            }
-        } else {
-            reselect = nil
+        guard Set(cli.runningAgyPIDs()) == initialPIDs, await canEvaluateAutomaticSwitch() else {
+            return (emitted, nil)
         }
+        // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
             source: .automatic(trigger: trigger),
-            emergencyQuotaInterrupt: activeExhausted,
-            reselect: reselect
+            expectedEmail: target.account.email,
+            expectedSourceEmail: active.email
         )
         switch outcome {
         case .switched(let coordinated):
-            pendingLeftContext = nil
             emitted.append(await recordAutomaticSwitch(
                 coordinated: coordinated,
                 trigger: trigger,
@@ -1058,29 +983,19 @@ public actor AntigravityAutoSwitchEngine {
                 leftSlot: active.number,
                 leftRawHeadroom: evaluatedActive.rawHeadroom
             ))
-        case .deferred(let reason, let runningPIDs, _):
-            pendingLeftContext = (fromSlot: active.number, rawHeadroom: evaluatedActive.rawHeadroom)
-            emitted.append(await publish(.deferred(
-                timestamp: tickNow,
-                reason: reason,
-                runningPIDs: runningPIDs
-            )))
         case .supersededByManual:
-            pendingLeftContext = nil
             emitted.append(await publish(.noSwitch(
                 timestamp: tickNow,
                 reason: "manual-pending",
                 detail: "Manual switch is pending"
             )))
         case .noChange(let reason):
-            pendingLeftContext = nil
             emitted.append(await publish(.noSwitch(
                 timestamp: tickNow,
                 reason: reason,
                 detail: nil
             )))
         case .failed(let message):
-            pendingLeftContext = nil
             emitted.append(await publish(.error(timestamp: now(), message: message)))
         }
 

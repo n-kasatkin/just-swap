@@ -34,6 +34,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     }
 
     var probeUsage: AntigravityUsage?
+    var restartDuringProbe: Int32?
     private var isolatedCalls = 0
     private var liveCalls = 0
 
@@ -51,6 +52,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
 
     func usageJSON() async throws -> AntigravityUsage {
         lock.withLock { liveCalls += 1 }
+        if let restartDuringProbe { setRunningPIDs([restartDuringProbe]) }
         if let probeUsage { return probeUsage }
         throw AntigravityError.cliFailed(status: 1, message: "unexpected live probe in unit test")
     }
@@ -213,6 +215,7 @@ struct AntigravityAutoSwitchTests {
         #expect(try await h.vault.loadState().activeAccountNumber == expected)
         #expect(await h.herdr.inspectAgyPanes().panes.first?.conversationID == "conv-1")
         #expect(await h.store.entry(for: "b@ex.com").lastGoodFetchedAt == h.clock.now())
+        if peerUsage == 100 { #expect(await h.herdr.recordedStopCalls().isEmpty) }
     }
 
     @Test func bestStrategySwitchesAtLineAndRespectsHysteresis() async throws {
@@ -324,12 +327,11 @@ struct AntigravityAutoSwitchTests {
         #expect(allEvents.contains { if case .switched(_, "proactive", 1, _, 2, "b@ex.com", _) = $0 { return true }; return false })
     }
 
-    @Test func cooldownQuarantineAndDeferLiveProcessWithClock() async throws {
+    @Test func cooldownAndQuarantineWithRunningTerminal() async throws {
         var settings = AntigravitySettings.defaults
         settings.strategy = "best"
         settings.threshold = 90
         settings.cooldownSeconds = 300
-        settings.liveProcessPolicy = .waitUntilClosed
         let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com", "c@ex.com"], settings: settings)
         defer { h.cleanup() }
         let now = h.clock.now()
@@ -340,13 +342,8 @@ struct AntigravityAutoSwitchTests {
         await h.seedUsage(email: "c@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: now.addingTimeInterval(86400 * 5), now: now))
         await h.store.setQuarantine(email: "b@ex.com", reason: "invalid_grant", fingerprint: nil, now: now)
 
-        // While an interactive `agy` process is running under `.deferSwitch`, switch is deferred.
+        // An unmanaged terminal stays open while the launch default changes.
         h.cli.setRunningPIDs([4242])
-        let deferredEvents = await h.engine.runTickOnce(skipRefresh: true)
-        #expect(deferredEvents.contains { if case .deferred(_, _, let pids) = $0 { return pids == [4242] }; return false })
-
-        // Once agy exits, switches to slot 3 (skipping quarantined slot 2).
-        h.cli.setRunningPIDs([])
         let switchedEvents = await h.engine.runTickOnce(skipRefresh: true)
         #expect(switchedEvents.contains { if case .switched(_, "proactive", 1, _, 3, "c@ex.com", _) = $0 { return true }; return false })
 
@@ -363,12 +360,11 @@ struct AntigravityAutoSwitchTests {
         #expect(afterCooldownEvents.contains { if case .switched(_, "proactive", 3, _, 1, "a@ex.com", _) = $0 { return true }; return false })
     }
 
-    @Test func deferredAutomaticSwitchReconciledViaEngineUpdatesCooldownAndEmitsEvent() async throws {
+    @Test func immediateAutomaticSwitchUpdatesCooldownAndEmitsEvent() async throws {
         var settings = AntigravitySettings.defaults
         settings.strategy = "best"
         settings.threshold = 90
         settings.cooldownSeconds = 300
-        settings.liveProcessPolicy = .waitUntilClosed
         let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"], settings: settings)
         defer { h.cleanup() }
         let now = h.clock.now()
@@ -390,21 +386,10 @@ struct AntigravityAutoSwitchTests {
         let collector = EventCollector()
         await h.engine.setOnEvent { event in collector.append(event) }
 
-        // Defer while agy is running.
         h.cli.setRunningPIDs([5151])
         _ = await h.engine.runTickOnce(skipRefresh: true)
-        #expect(await h.engine.currentState().lastSwitchAt == nil)
-
-        // agy exits; reconcilePendingSwitch commits the deferred automatic switch.
-        h.cli.setRunningPIDs([])
-        h.clock.advance(by: 10)
-        let outcome = await h.engine.reconcilePendingSwitch()
-        if case .switched(let res) = outcome {
-            #expect(res.switchResult.toSlot == 2)
-            #expect(res.source == .automatic(trigger: "proactive"))
-        } else {
-            Issue.record("Expected deferred automatic switch to commit, got \(String(describing: outcome))")
-        }
+        #expect(try await h.vault.loadState().activeAccountNumber == 2)
+        #expect(await h.engine.coordinator.currentState().pendingSwitch == nil)
 
         let persisted = await h.engine.currentState()
         #expect(persisted.lastSwitchAt == h.clock.now())
@@ -417,41 +402,48 @@ struct AntigravityAutoSwitchTests {
         })
     }
 
-    @Test("Restored autoswitch rechecks quota before committing or cancelling", arguments: [false, true])
-    func restoredAutomaticSwitchRechecksQuota(activeRecovered: Bool) async throws {
-        var settings = AntigravitySettings.defaults
-        settings.liveProcessPolicy = .waitUntilClosed
-        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"], settings: settings)
+    @Test func manualSwitchIgnoresQuotaErrorFromPreviousAccount() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
         defer { h.cleanup() }
-        func usage(_ used: Double) -> AntigravityUsage {
-            makeUsage(gemini5hUsed: used, geminiWeeklyUsed: 0, geminiWeeklyReset: nil, now: h.clock.now())
-        }
-        await h.seedUsage(email: "a@ex.com", usage: usage(100))
-        await h.seedUsage(email: "b@ex.com", usage: usage(10))
-        h.cli.setRunningPIDs([42])
-        if activeRecovered {
-            await h.engine.coordinator.requestSwitch(
-                toSlot: 2, source: .automatic(trigger: "quota-exhausted"), emergencyQuotaInterrupt: true
-            )
-        } else {
-            await h.engine.runTickOnce(skipRefresh: true)
-        }
-        await h.engine.stop(cancelPending: false)
+        let logDir = h.dir.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let log = logDir.appendingPathComponent("cli-old.log")
+        h.clock.advance(by: 1)
+        let signalDate = h.clock.now()
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMdd HH:mm:ss"
+        try Data("E\(formatter.string(from: signalDate)).000000 42 client.go:42] RESOURCE_EXHAUSTED: code 429\n".utf8).write(to: log)
+        try FileManager.default.setAttributes([.modificationDate: signalDate], ofItemAtPath: log.path)
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 5, geminiWeeklyUsed: 5, geminiWeeklyReset: nil, now: signalDate))
+        h.clock.advance(by: 2)
+        _ = await h.engine.switchManually(toSlot: 2, expectedEmail: "b@ex.com")
+        h.cli.setRunningPIDs([43])
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog() == nil)
+        h.clock.advance(by: 2)
+        let late = h.clock.now()
+        try Data("E\(formatter.string(from: late)).000000 42 client.go:42] RESOURCE_EXHAUSTED: code 429\n".utf8).write(to: log)
+        try FileManager.default.setAttributes([.modificationDate: late], ofItemAtPath: log.path)
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 5, geminiWeeklyUsed: 5, geminiWeeklyReset: nil, now: late)
+        #expect(await h.engine.checkQuotaExhaustionWatchdog() == nil)
+        #expect(try await h.vault.loadState().activeAccountNumber == 2)
+    }
 
-        h.cli.setRunningPIDs([])
-        if activeRecovered {
-            await h.seedUsage(email: "a@ex.com", usage: usage(20))
-        }
-        let restarted = AntigravityAutoSwitchEngine(
-            vault: h.vault, usageService: h.usageService, cli: h.cli,
-            herdrRestarter: h.herdr, now: { h.clock.now() }
+    @Test func watchdogRejectsRestartDuringQuotaRefresh() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        let engine = AntigravityAutoSwitchEngine(
+            vault: h.vault, usageService: h.usageService, cli: h.cli, herdrRestarter: h.herdr,
+            detectExhaustion: { _, now in .init(logFile: "cli.log", reason: "429", detectedAt: now) },
+            now: { h.clock.now() }
         )
-        let restored = await restarted.coordinator.reconcileOnStartup()
-        try #require(restored.pendingSwitch?.targetSlot == 2)
-        await restarted.reconcilePendingSwitch()
-        #expect(try await h.vault.loadState().activeAccountNumber == (activeRecovered ? 1 : 2))
-        #expect(await restarted.currentState().lastSwitchAt == (activeRecovered ? nil : h.clock.now()))
-        #expect(await restarted.coordinator.currentState().pendingSwitch == nil)
+        h.cli.setRunningPIDs([42])
+        h.cli.restartDuringProbe = 43
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 5, geminiWeeklyReset: nil, now: h.clock.now())
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 5, geminiWeeklyUsed: 5, geminiWeeklyReset: nil, now: h.clock.now()))
+        #expect(await engine.checkQuotaExhaustionWatchdog() == nil)
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
     }
 
     @Test func driftedActiveSlotProbesViaIsolatedCLIWithoutDeferring() async throws {
@@ -479,6 +471,10 @@ struct AntigravityAutoSwitchTests {
         let liveRaw = try await h.keychain.read(service: h.vault.liveKeychainService, account: h.vault.liveKeychainAccount)
         let livePayload = try AntigravityCredentialPayload.decode(raw: try #require(liveRaw))
         #expect(livePayload.canonicalEmail == "b@ex.com")
+
+        h.cli.setRunningPIDs([])
+        await h.engine.runTickOnce(skipRefresh: true)
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
 
         let entry = await h.store.entry(for: "a@ex.com")
         #expect(entry.lastError == nil)
@@ -521,13 +517,7 @@ struct AntigravityAutoSwitchTests {
         try Data(firstLine.utf8).write(to: logURL)
         try FileManager.default.setAttributes([.modificationDate: firstSignalTime], ofItemAtPath: logURL.path)
 
-        await h.herdr.setBackgroundWork(true)
-        await h.engine.checkQuotaExhaustionWatchdog(now: firstSignalTime)
-        #expect(try await h.vault.loadState().activeAccountNumber == 1)
-        #expect(await h.herdr.inspectAgyPanes().panes.first?.conversationID == "conv-429")
-        await h.engine.reconcilePendingSwitch()
-        await h.herdr.setBackgroundWork(false)
-        let firstOutcome = await h.engine.reconcilePendingSwitch()
+        let firstOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: firstSignalTime)
         if case .switched(let res) = firstOutcome {
             #expect(res.switchResult.toSlot == 2)
             #expect(res.source == .automatic(trigger: "quota-exhausted"))

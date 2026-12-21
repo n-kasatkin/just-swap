@@ -570,7 +570,8 @@ public actor AntigravitySwitchCoordinator {
                 }
                 // A slow launch became visible or the interrupted session stayed open.
                 if !waiting {
-                    if !failure.continueInterrupted {
+                    let needsScheduleRestore = failure.waitForExitUntil == nil && !(failure.pane.schedules ?? []).isEmpty
+                    if !failure.continueInterrupted && failure.awaitingPrompt != true && !needsScheduleRestore {
                         failedResumeByPaneID.removeValue(forKey: id)
                     } else if visible.isVerifiedIdle, paneID != nil || (failure.retry.next ?? .distantPast) <= now() {
                         _ = await finishResume(visible, originalID: id)
@@ -689,9 +690,11 @@ public actor AntigravitySwitchCoordinator {
             _ = await refreshSessionState()
             return .init(warnings: ["Verify the active agy account before restarting Herdr sessions"])
         }
+        let continueInterrupted = !paneToResume.isVerifiedIdle
         failedResumeByPaneID[paneID] = RetainedFailure(
             pane: paneToResume, targetSlot: activeAccount.number, targetEmail: activeAccount.email,
-            reason: "Resuming Herdr pane \(paneID)", continueInterrupted: true, capturedAt: now()
+            reason: "Resuming Herdr pane \(paneID)", waitForExitUntil: now().addingTimeInterval(90),
+            continueInterrupted: continueInterrupted, capturedAt: now()
         )
         guard checkpoint() else {
             failedResumeByPaneID.removeValue(forKey: paneID)
@@ -726,7 +729,9 @@ public actor AntigravitySwitchCoordinator {
                 pane: failure.pane,
                 targetSlot: activeAccount.number,
                 targetEmail: activeAccount.email,
-                reason: failure.reason, continueInterrupted: true, capturedAt: now()
+                reason: failure.reason,
+                waitForExitUntil: now().addingTimeInterval(90),
+                continueInterrupted: continueInterrupted, capturedAt: now()
             )
             failedResumeByPaneID[recoveryID]?.retry.schedule(after: now())
             await vault.appendLog(level: "WARNING", message: failure.reason)
@@ -883,12 +888,13 @@ public actor AntigravitySwitchCoordinator {
             guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
             // Persist recovery data before the very first keystroke.
             for pane in herdrPanesToResume {
+                let subagents = pane.conversationID.map(inFlightSubagentsProvider) ?? []
                 failedResumeByPaneID[pane.paneID] = RetainedFailure(
                     pane: pane, targetSlot: source.slot, targetEmail: source.email,
                     reason: "Waiting for agy to exit before restoring Herdr pane \(pane.paneID)",
                     waitForExitUntil: now().addingTimeInterval(90),
-                    subagents: pane.conversationID.map(inFlightSubagentsProvider) ?? [],
-                    continueInterrupted: true, capturedAt: now()
+                    subagents: subagents,
+                    continueInterrupted: !pane.isVerifiedIdle || !subagents.isEmpty, capturedAt: now()
                 )
             }
             guard checkpoint(), !Task.isCancelled else {
@@ -1026,16 +1032,17 @@ public actor AntigravitySwitchCoordinator {
 
     private func finishResume(_ pane: AntigravityHerdrPane, originalID: String) async -> String? {
         guard var recovery = failedResumeByPaneID[originalID] else { return nil }
-        var prompt = AntigravitySubagentTracker.buildContinuationPrompt(inFlightSubagents: recovery.subagents)
+        var fallbackLines: [String] = []
         if let root = recovery.pane.conversationID, let schedules = recovery.pane.schedules {
             let previous = adoptedThrough
             for schedule in schedules {
                 guard let timer = RestoredTimer(root: root, schedule: schedule, capturedAt: recovery.capturedAt ?? now()) else {
                     // Delegate cron dialects the local clock cannot evaluate to agy's own scheduler.
-                    prompt += "\nUse manage_task to check for task \(schedule.conversationID)/task-\(schedule.step)."
-                    prompt += " If absent, restore it with schedule using the original prompt, cron \(schedule.cron ?? "")"
-                    if let count = schedule.remainingIterations { prompt += " and \(count) remaining iterations" }
-                    prompt += ". Verify it is running."
+                    var line = "Use manage_task to check for task \(schedule.conversationID)/task-\(schedule.step)."
+                    line += " If absent, restore it with schedule using the original prompt, cron \(schedule.cron ?? "")"
+                    if let count = schedule.remainingIterations { line += " and \(count) remaining iterations" }
+                    line += ". Verify it is running."
+                    fallbackLines.append(line)
                     continue
                 }
                 guard schedule.step > (previous[schedule.conversationID] ?? -1) else { continue }
@@ -1043,13 +1050,18 @@ public actor AntigravitySwitchCoordinator {
                 adoptedThrough[schedule.conversationID] = max(adoptedThrough[schedule.conversationID] ?? -1, schedule.step)
             }
         }
-        guard recovery.continueInterrupted else {
+        guard recovery.continueInterrupted || !fallbackLines.isEmpty else {
             failedResumeByPaneID.removeValue(forKey: originalID)
             checkpoint()
             return nil
         }
+        let promptLines = recovery.continueInterrupted
+            ? [AntigravitySubagentTracker.buildContinuationPrompt(inFlightSubagents: recovery.subagents)] + fallbackLines
+            : fallbackLines
+        let prompt = promptLines.joined(separator: "\n")
         func retryWhenReady() -> String {
-            recovery.reason = "Waiting to verify Herdr pane \(pane.paneID) before sending Continue"
+            let action = recovery.continueInterrupted ? "sending Continue" : "restoring schedule"
+            recovery.reason = "Waiting to verify Herdr pane \(pane.paneID) before \(action)"
             recovery.awaitingPrompt = true
             recovery.retry.schedule(after: now())
             recovery.pane.paneID = pane.paneID
@@ -1077,18 +1089,22 @@ public actor AntigravitySwitchCoordinator {
         }
         do {
             try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prompt)
-            await vault.appendLog(level: "INFO", message: "Sent auto-continue to Herdr pane \(pane.paneID)")
+            let message = recovery.continueInterrupted
+                ? "Sent auto-continue to Herdr pane \(pane.paneID)"
+                : "Sent schedule restoration to Herdr pane \(pane.paneID)"
+            await vault.appendLog(level: "INFO", message: message)
             return nil
         } catch HerdrPromptError.blocked, AntigravityError.cliNotFound {
             return retryWhenReady()
         } catch {
-            let warning = "Auto-continue failed in Herdr pane \(pane.paneID): \(error.localizedDescription)"
+            let label = recovery.continueInterrupted ? "Auto-continue" : "Schedule restoration"
+            let warning = "\(label) failed in Herdr pane \(pane.paneID): \(error.localizedDescription)"
             await vault.appendLog(level: "WARNING", message: warning)
             return warning
         }
     }
 
-    /// Deliver only in the original conversation, after Continue. A native replacement
+    /// Deliver only in the original conversation, after resume finishes (including any Continue or schedule restoration prompt). A native replacement
     /// owns its future triggers, including when the user has already cancelled it.
     public func deliverDueTimers() async {
         guard !isEvaluatingPending, !needsJournalLoad, journalError == nil, !purging,
@@ -1201,7 +1217,7 @@ public actor AntigravitySwitchCoordinator {
                 reason = "Resuming pane \(pane.paneID) with exact conversation ID"
                 canResume = false
             } else if let failure {
-                if failure.continueInterrupted, failure.pane.conversationID == pane.conversationID,
+                if (failure.continueInterrupted || failure.awaitingPrompt == true), failure.pane.conversationID == pane.conversationID,
                    !reportsAnotherAccount(pane, expected: failure.targetEmail) {
                     state = verifiedBinding == nil ? .unverified : .waiting
                 } else {

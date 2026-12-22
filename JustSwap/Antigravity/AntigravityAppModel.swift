@@ -39,6 +39,9 @@ final class AntigravityAppModel {
     let coordinator: AntigravitySwitchCoordinator
     let engine: AntigravityAutoSwitchEngine
     @ObservationIgnored private let notifier = Notifier()
+    @ObservationIgnored private var activityToken: NSObjectProtocol?
+    @ObservationIgnored private var lastNotifiedAtByKey: [String: Date] = [:]
+    @ObservationIgnored private let notificationDedupeSeconds: TimeInterval = 1800
     @ObservationIgnored private var timers: [Timer] = []
     @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
     @ObservationIgnored private var startupTask: Task<Void, Never>?
@@ -133,6 +136,12 @@ final class AntigravityAppModel {
     // MARK: - Lifecycle
 
     func start() {
+        if activityToken == nil {
+            activityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Monitor Antigravity quota and switch accounts"
+            )
+        }
         if !previewWindow {
             notifier.requestAuthorization()
         }
@@ -162,6 +171,19 @@ final class AntigravityAppModel {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
                     if case .failed(let message) = outcome {
                         model.actionError = message
+                        model.postDeduplicatedNotification(
+                            key: "recovery",
+                            title: "Antigravity: Recovery failed",
+                            body: message
+                        )
+                    } else if case .switched = outcome {
+                        model.lastNotifiedAtByKey.removeValue(forKey: "recovery")
+                    }
+                }
+                if recovering {
+                    let stillRecovering = await model.coordinator.hasDurableRecovery
+                    if !stillRecovering {
+                        model.lastNotifiedAtByKey.removeValue(forKey: "recovery")
                     }
                 }
             }
@@ -185,6 +207,10 @@ final class AntigravityAppModel {
 
     func shutdown() {
         startupComplete = false
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
         startupTask?.cancel()
         startupTask = nil
         for t in timers { t.invalidate() }
@@ -273,7 +299,22 @@ final class AntigravityAppModel {
             autoStatus = .watching
         case .noSwitch(_, let reason, let detail):
             lastDecision = detail.map { "\(reason) (\($0))" } ?? reason
+            if reason == "quota-exhausted-no-candidate" || reason == "no-under-line-candidate" || reason == "no-eligible-account" {
+                postDeduplicatedNotification(
+                    key: "no-switch:\(reason)",
+                    title: "Antigravity: Cannot switch account",
+                    body: detail ?? reason
+                )
+            } else if reason == "below-threshold" {
+                lastNotifiedAtByKey = lastNotifiedAtByKey.filter {
+                    $0.key != "error" && $0.key != "all-exhausted" && !$0.key.hasPrefix("no-switch:")
+                }
+            }
         case .switched(_, let trigger, _, _, let toSlot, _, let warnings):
+            lastNotifiedAtByKey = lastNotifiedAtByKey.filter {
+                !$0.key.hasPrefix("keychain-drift:") && !$0.key.hasPrefix("no-switch:")
+                    && $0.key != "error" && $0.key != "recovery" && $0.key != "all-exhausted"
+            }
             if warnings.isEmpty {
                 lastDecision = "switched → #\(toSlot) (\(trigger))"
             } else {
@@ -282,8 +323,18 @@ final class AntigravityAppModel {
                 postNotification(for: event)
             }
             Task { await reloadAll() }
-        case .quarantined, .allExhausted, .keychainDriftDetected:
+        case .quarantined:
             postNotification(for: event)
+            Task { await reloadAll() }
+        case .allExhausted:
+            if shouldNotify(key: "all-exhausted") {
+                postNotification(for: event)
+            }
+            Task { await reloadAll() }
+        case .keychainDriftDetected(_, let expectedSlot, _, let actualEmail, _):
+            if shouldNotify(key: "keychain-drift:\(expectedSlot):\(actualEmail ?? "empty")") {
+                postNotification(for: event)
+            }
             Task { await reloadAll() }
         case .unquarantined:
             Task { await reload() }
@@ -291,7 +342,26 @@ final class AntigravityAppModel {
             autoStatus = .error(message)
             lastDecision = message
             actionError = message
+            postDeduplicatedNotification(
+                key: "error",
+                title: "Antigravity: Autoswitch error",
+                body: message
+            )
         }
+    }
+
+    private func shouldNotify(key: String) -> Bool {
+        let now = Date()
+        if let last = lastNotifiedAtByKey[key], now.timeIntervalSince(last) < notificationDedupeSeconds {
+            return false
+        }
+        lastNotifiedAtByKey[key] = now
+        return true
+    }
+
+    private func postDeduplicatedNotification(key: String, title: String, body: String) {
+        guard shouldNotify(key: key) else { return }
+        notifier.post(title: title, body: body)
     }
 
     private func postNotification(for event: AntigravityAutoEvent) {
@@ -368,6 +438,9 @@ final class AntigravityAppModel {
         accounts = roster.accounts.sorted { $0.number < $1.number }
         activeAccount = roster.activeAccount
         driftedLiveEmail = roster.driftedLiveEmail
+        if driftedLiveEmail == nil {
+            lastNotifiedAtByKey = lastNotifiedAtByKey.filter { !$0.key.hasPrefix("keychain-drift:") }
+        }
         liveProcessWarning = nil
         loadedAt = Date()
         recordSparklineSamples(from: accounts)

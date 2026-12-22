@@ -21,7 +21,7 @@ public struct AntigravityLogWatchdog: Sendable {
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        tailBytes: Int = 16_384
+        tailBytes: Int = 131_072
     ) {
         self.homeDirectory = homeDirectory
         self.tailBytes = max(1, tailBytes)
@@ -70,27 +70,33 @@ public struct AntigravityLogWatchdog: Sendable {
             }
 
             var currentLineTimestamp: Date?
+            var entryLines: [String] = []
             var latestSignal: AntigravityQuotaExhaustionSignal?
+
+            func flushEntry() {
+                guard !entryLines.isEmpty, let lineTime = currentLineTimestamp, lineTime >= since else {
+                    entryLines.removeAll(keepingCapacity: true)
+                    return
+                }
+                if let reason = Self.matchExhaustionLine(entryLines.joined(separator: "\n")) {
+                    latestSignal = AntigravityQuotaExhaustionSignal(
+                        logFile: candidate.url.path,
+                        reason: reason,
+                        detectedAt: lineTime
+                    )
+                }
+                entryLines.removeAll(keepingCapacity: true)
+            }
 
             for rawLine in tailText.split(whereSeparator: \.isNewline) {
                 let line = String(rawLine)
                 if let parsedTimestamp = Self.parseGlogTimestamp(from: line, referenceDate: now, calendar: calendar) {
+                    flushEntry()
                     currentLineTimestamp = parsedTimestamp
                 }
-
-                guard let reason = Self.matchExhaustionLine(line) else {
-                    continue
-                }
-
-                guard let lineTime = currentLineTimestamp, lineTime >= since else {
-                    continue
-                }
-                latestSignal = AntigravityQuotaExhaustionSignal(
-                    logFile: candidate.url.path,
-                    reason: reason,
-                    detectedAt: lineTime
-                )
+                entryLines.append(line)
             }
+            flushEntry()
 
             if let latestSignal {
                 return latestSignal
@@ -100,13 +106,21 @@ public struct AntigravityLogWatchdog: Sendable {
         return nil
     }
 
-    /// Matches hard quota exhaustion signatures on a single line (case-insensitive).
+    /// Matches hard quota exhaustion signatures across a log line or multi-line entry (case-insensitive).
     /// Returns a concise human-readable reason on match, or `nil` for normal / transient log lines.
     public static func matchExhaustionLine(_ text: String) -> String? {
+        var sawResourceExhausted = false
+        var sawCode429 = false
+
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let lower = rawLine.lowercased()
 
-            if lower.contains("resource_exhausted") {
+            let hasResourceExhausted = lower.contains("resource_exhausted")
+            let has429 = containsCode429(in: lower)
+            if hasResourceExhausted { sawResourceExhausted = true }
+            if has429 { sawCode429 = true }
+
+            if hasResourceExhausted {
                 if lower.contains("individual quota reached") {
                     return "RESOURCE_EXHAUSTED: individual quota reached"
                 }
@@ -116,39 +130,50 @@ public struct AntigravityLogWatchdog: Sendable {
                 if lower.contains("quota_exhausted") {
                     return "RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED"
                 }
-                if containsCode429(in: lower) {
+                if has429 {
                     return "RESOURCE_EXHAUSTED: code 429"
                 }
             }
 
+            if lower.contains("third-party quota reached") {
+                return "Third-party quota reached"
+            }
+            if lower.contains("individual quota reached") {
+                return "Individual quota reached"
+            }
+            if lower.contains("quota limit reached") {
+                return "Quota limit reached"
+            }
+            if lower.contains("model quota reached") {
+                return "Model quota reached"
+            }
             if lower.contains("credits balance is too low") {
                 return "Credits balance is too low"
             }
-
+            if lower.contains("out of ai credits"), !lower.contains("ai: out of credits") {
+                return "Out of AI credits"
+            }
             if lower.contains("daily or billing cap") {
                 return "Daily or billing cap reached"
             }
+        }
+
+        if sawResourceExhausted && sawCode429 {
+            return "RESOURCE_EXHAUSTED: code 429"
         }
         return nil
     }
 
     // MARK: - Helpers
 
-    private static func containsCode429(in lowercasedLine: String) -> Bool {
-        for prefix in ["code 429", "code: 429", "code=429"] {
-            var searchStart = lowercasedLine.startIndex
-            while let range = lowercasedLine.range(of: prefix, range: searchStart..<lowercasedLine.endIndex) {
-                if range.upperBound == lowercasedLine.endIndex {
-                    return true
-                }
-                let nextChar = lowercasedLine[range.upperBound]
-                if !nextChar.isASCII || !nextChar.isNumber {
-                    return true
-                }
-                searchStart = range.upperBound
-            }
-        }
-        return false
+    private static let code429Regex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![a-z0-9_])(?:"?(?:code|status(?:[-_]?code)?|error)"?\s*[:=\s]\s*|http(?:/\d(?:\.\d)?)?[\s-]+)"?429"?(?![0-9])"#
+    )
+
+    static func containsCode429(in lowercasedLine: String) -> Bool {
+        guard let regex = code429Regex else { return false }
+        let range = NSRange(lowercasedLine.startIndex..<lowercasedLine.endIndex, in: lowercasedLine)
+        return regex.firstMatch(in: lowercasedLine, options: [], range: range) != nil
     }
 
     private func readTail(of url: URL, maxBytes: Int) -> String? {

@@ -52,11 +52,14 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
     /// `security -i` reads lines via a 4096-byte `fgets()` buffer; keep 64 bytes of margin.
     public static let stdinLineLimit = 4096 - 64
     private static let itemNotFoundStatus: Int32 = 44
+    private static let duplicateItemStatus: Int32 = 45
     private static let interactionNotAllowedStatus: Int32 = 36
     private static let userCanceledStatus: Int32 = 128
+    private static let duplicateRetryDelaysMs: [UInt64] = [50, 100, 200, 400]
 
     public let timeout: TimeInterval
     private let environment: [String: String]
+    private let securityRunner: @Sendable ([String], String?) async throws -> ProcessResult
 
     public init(
         timeout: TimeInterval = 5.0,
@@ -64,6 +67,25 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
     ) {
         self.timeout = timeout
         self.environment = environment
+        self.securityRunner = { args, stdin in
+            try await ProcessRunner.run(
+                Self.securityExecutable,
+                args,
+                environment: environment,
+                timeout: timeout,
+                stdin: stdin
+            )
+        }
+    }
+
+    init(
+        timeout: TimeInterval = 5.0,
+        environment: [String: String] = CoreEnvironment.make(),
+        securityRunner: @escaping @Sendable ([String], String?) async throws -> ProcessResult
+    ) {
+        self.timeout = timeout
+        self.environment = environment
+        self.securityRunner = securityRunner
     }
 
     public func read(service: String, account: String) async throws -> String? {
@@ -89,26 +111,51 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
         let stdinLine = Self.interactiveWriteLine(service: service, account: account, value: value)
 
         if stdinLine.utf8.count <= Self.stdinLineLimit {
-            let result = try await runSecurity(["-i"], stdin: stdinLine)
-            // `security -i` can occasionally exit 0 while printing a SecKeychain error to stderr.
-            let stderrTrimmed = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if result.status == 0, Self.looksLikeInteractiveError(stderrTrimmed) {
-                throw Self.classifyFailure(status: 1, stderr: stderrTrimmed, op: "add-generic-password")
-            }
-            guard result.status == 0 else {
-                throw Self.classifyFailure(status: result.status, stderr: result.stderrText, op: "add-generic-password")
+            var attempt = 0
+            while true {
+                let result = try await runSecurity(["-i"], stdin: stdinLine)
+                // `security -i` can occasionally exit 0 while printing a SecKeychain error to stderr.
+                let stderrTrimmed = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isDuplicate = Self.isDuplicateItemFailure(status: result.status, stderr: stderrTrimmed)
+                if isDuplicate && attempt < Self.duplicateRetryDelaysMs.count {
+                    try await Task.sleep(for: .milliseconds(Self.duplicateRetryDelaysMs[attempt]))
+                    attempt += 1
+                    continue
+                }
+                if result.status == 0, Self.looksLikeInteractiveError(stderrTrimmed) {
+                    throw Self.classifyFailure(status: 1, stderr: stderrTrimmed, op: "add-generic-password")
+                }
+                guard result.status == 0 else {
+                    throw Self.classifyFailure(status: result.status, stderr: result.stderrText, op: "add-generic-password")
+                }
+                return
             }
         } else {
             // Exceeds `security -i` 4096-byte line buffer: write directly via Security.framework
             // in-process so credential bytes are never exposed on process argv.
-            try await Task.detached(priority: .userInitiated) {
-                try Self.writeViaSecurityFramework(service: service, account: account, value: value)
-            }.value
+            let data = Data(value.utf8)
+            var status: OSStatus = errSecSuccess
+            for attempt in 0...Self.duplicateRetryDelaysMs.count {
+                status = await Task.detached(priority: .userInitiated) {
+                    Self.writeOnceViaSecurityFramework(service: service, account: account, data: data)
+                }.value
+                if status == errSecDuplicateItem && attempt < Self.duplicateRetryDelaysMs.count {
+                    try await Task.sleep(for: .milliseconds(Self.duplicateRetryDelaysMs[attempt]))
+                    continue
+                }
+                break
+            }
+            guard status == errSecSuccess else {
+                let msg = (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
+                if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
+                    throw AntigravityError.keychainLocked(msg)
+                }
+                throw AntigravityError.keychainFailed(status: status, message: msg)
+            }
         }
     }
 
-    private static func writeViaSecurityFramework(service: String, account: String, value: String) throws {
-        let data = Data(value.utf8)
+    private static func writeOnceViaSecurityFramework(service: String, account: String, data: Data) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -123,13 +170,7 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
             addQuery[kSecValueData as String] = data
             status = SecItemAdd(addQuery as CFDictionary, nil)
         }
-        guard status == errSecSuccess else {
-            let msg = (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
-            if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
-                throw AntigravityError.keychainLocked(msg)
-            }
-            throw AntigravityError.keychainFailed(status: status, message: msg)
-        }
+        return status
     }
 
     public func delete(service: String, account: String) async throws {
@@ -158,13 +199,7 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
 
     private func runSecurity(_ args: [String], stdin: String? = nil) async throws -> ProcessResult {
         do {
-            return try await ProcessRunner.run(
-                Self.securityExecutable,
-                args,
-                environment: environment,
-                timeout: timeout,
-                stdin: stdin
-            )
+            return try await securityRunner(args, stdin)
         } catch let err as CoreError {
             switch err {
             case .timeout(let s):
@@ -178,6 +213,15 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
     }
 
     // MARK: - Pure Helpers (internal for tests)
+
+    static func isDuplicateItemFailure(status: Int32, stderr: String) -> Bool {
+        if status == duplicateItemStatus { return true }
+        let lower = stderr.lowercased()
+        return lower.contains("already exists in the keychain")
+            || lower.contains("-25299")
+            || lower.contains("duplicate item")
+            || lower.contains("errsecduplicateitem")
+    }
 
     static func interactiveWriteLine(service: String, account: String, value: String) -> String {
         let header = "add-generic-password -U -a \(quoteForInteractive(account)) -s \(quoteForInteractive(service))"

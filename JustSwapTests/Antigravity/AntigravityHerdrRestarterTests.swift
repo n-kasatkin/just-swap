@@ -881,4 +881,397 @@ struct AntigravityHerdrRestarterTests {
         let remaining = await restarter.inspectAgyPanes()
         #expect(remaining.panes.first?.conversationID == "one")
     }
+
+    @Test("Preserves extended flags, ignores values of skipped flags, stops at --, and extracts fallback mode")
+    func preservesExtendedFlagsAndFallbackMode() {
+        let extracted = AntigravityHerdrRestarter.extractPreservedFlags(
+            fromArguments: [
+                "agy", "--agent", "coder", "--project", "p1", "--sandbox", "--no-server",
+                "--settings", "/tmp/s.json", "--disable-slash-commands",
+                "-p", "--model injected --effort max",
+                "--model", "gemini-3-pro", "--add-dir", "/tmp/d1",
+                "--", "--effort", "low",
+            ]
+        )
+        #expect(extracted == [
+            "--model", "gemini-3-pro", "--agent", "coder", "--project", "p1",
+            "--settings", "/tmp/s.json", "--add-dir", "/tmp/d1",
+            "--sandbox", "--no-server", "--disable-slash-commands",
+        ])
+        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--mode", "auto", "-p", "--mode plan"]) == "auto")
+        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--dangerously-skip-permissions"]) == "bypass")
+    }
+
+    @Test("Snapshot details detect quota menus without matching benign statusline or inline prose")
+    func snapshotQuotaMenuAndAccountParsing() {
+        let quotaMenu = """
+        Quota limit reached
+        Upgrade to keep going
+        account: alice (Google AI Pro) · ctx 40%
+        """
+        let q = AntigravityHerdrRestarter.parsePaneSnapshotDetails(quotaMenu)
+        #expect(q.quotaBlocked)
+        #expect(q.accountShortName == "alice")
+
+        let benign = """
+        See account: decoy in the docs above
+        auto mode · AI: Out of credits
+        """
+        let b = AntigravityHerdrRestarter.parsePaneSnapshotDetails(benign)
+        #expect(!b.quotaBlocked)
+        #expect(b.accountShortName == nil)
+    }
+
+    @Test("Stop updates pane status when session transitions from idle to working before ctrl+c")
+    func stopCapturesLateWorkingTransition() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("conv-race", home: home)
+        let listCalls = OSAllocatedUnfairLock(initialState: 0)
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let count = listCalls.withLock { $0 += 1; return $0 }
+                    let body: String
+                    if count == 1 {
+                        body = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"conv-race"}}]}}"#
+                    } else if count == 2 {
+                        body = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"working","agent_session":{"value":"conv-race"}}]}}"#
+                    } else {
+                        body = #"{"result":{"agents":[]}}"#
+                    }
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args == ["pane", "process-info", "--pane", "p1"] { return foregroundAgyProcess }
+                return ProcessResult(status: 0, stdout: Data("auto mode".utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let result = await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "conv-race", status: "idle")],
+            allowInterruptWorking: true
+        )
+        #expect(result.restartedPanes.first?.status == "working")
+    }
+
+    @Test("Stop allows verified quota-menu panes and rejects drafts, approvals, or dismissed menus")
+    func stopAllowsQuotaBlockedMenuAndRejectsDraftOrApproval() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("conv-q", home: home)
+
+        // (a) Real quota-blocked menu pane is stopped through listAgyPanes -> snapshot -> stillOriginal.
+        let listCalls = OSAllocatedUnfairLock(initialState: 0)
+        let allowed = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let count = listCalls.withLock { $0 += 1; return $0 }
+                    let body = count <= 3
+                        ? #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"blocked","has_pending_input":true,"agent_session":{"value":"conv-q"}}]}}"#
+                        : #"{"result":{"agents":[]}}"#
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args == ["pane", "process-info", "--pane", "p1"] { return foregroundAgyProcess }
+                if args.prefix(2) == ["pane", "read"] {
+                    return ProcessResult(status: 0, stdout: Data("Quota limit reached\nUpgrade to keep going".utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let stopped = await allowed.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "conv-q", status: "blocked", hasPendingInput: true, isQuotaBlocked: true)],
+            allowInterruptWorking: true
+        )
+        #expect(stopped.restartedPanes.map(\.paneID) == ["p1"])
+
+        // (b) Dismissed quota menu (now non-quota pending input) must NOT receive ctrl+c.
+        let readCalls = OSAllocatedUnfairLock(initialState: 0)
+        let ctrlCSent = OSAllocatedUnfairLock(initialState: false)
+        let dismissed = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let body = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"blocked","has_pending_input":true,"agent_session":{"value":"conv-q"}}]}}"#
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args == ["pane", "process-info", "--pane", "p1"] { return foregroundAgyProcess }
+                if args.prefix(2) == ["pane", "read"] {
+                    let count = readCalls.withLock { $0 += 1; return $0 }
+                    let text = count == 1 ? "Quota limit reached\nUpgrade to keep going" : "Choose option 1 or 2"
+                    return ProcessResult(status: 0, stdout: Data(text.utf8), stderr: Data())
+                }
+                if args.contains("ctrl+c") { ctrlCSent.withLock { $0 = true } }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let rejectedDismissed = await dismissed.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "conv-q", status: "blocked", hasPendingInput: true, isQuotaBlocked: true)],
+            allowInterruptWorking: true
+        )
+        #expect(rejectedDismissed.restartedPanes.isEmpty)
+        #expect(!ctrlCSent.withLock { $0 })
+
+        // (c) Idle draft and (d) [Approval required] must NOT be treated as quota-blocked.
+        let draftOrApproval = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let body = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","has_pending_input":true,"agent_session":{"value":"conv-q"}},{"pane_id":"p2","agent":"agy","status":"blocked","has_pending_input":true,"agent_session":{"value":"conv-q"}}]}}"#
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    let text = args.last == "p2"
+                        ? "[Approval required] Edit file containing Quota limit reached"
+                        : "Quota limit reached\n> draft"
+                    return ProcessResult(status: 0, stdout: Data(text.utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let inspected = await draftOrApproval.inspectAgyPanes()
+        #expect(inspected.panes.allSatisfy { !$0.isQuotaBlocked })
+    }
+
+    @Test("extractExecutionMode does not swallow following flag when value is missing")
+    func extractExecutionModeDoesNotSwallowFollowingFlag() {
+        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--model", "--dangerously-skip-permissions"]) == "bypass")
+        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--mode", "--dangerously-skip-permissions"]) == "bypass")
+    }
+
+    @Test("submitPrompt classifies real herdr 0.9.5 retryable and post-delivery error codes")
+    func submitPromptClassifiesRealHerdrRetryableAndPostDeliveryCodes() async throws {
+        for code in ["agent_pane_busy", "agent_pane_unavailable", "agent_not_ready"] {
+            let restarter = AntigravityHerdrRestarter(
+                binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+                commandRunner: { _, _, _ in
+                    ProcessResult(status: 1, stdout: Data(), stderr: Data(#"{"error":{"code":"\#(code)","message":"busy"}}"#.utf8))
+                }
+            )
+            do {
+                try await restarter.submitPrompt(paneID: "p1", text: "Continue")
+                Issue.record("Expected retryable error for \(code)")
+            } catch HerdrPromptError.retryable {
+                // Expected.
+            }
+        }
+
+        for code in ["agent_prompt_stalled", "agent_launch_pending", "server_unavailable"] {
+            let nonRetryable = AntigravityHerdrRestarter(
+                binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+                commandRunner: { _, _, _ in
+                    ProcessResult(status: 1, stdout: Data(), stderr: Data(#"{"error":{"code":"\#(code)","message":"agent_pane_busy agent_blocked"}}"#.utf8))
+                }
+            )
+            do {
+                try await nonRetryable.submitPrompt(paneID: "p1", text: "Continue")
+                Issue.record("Expected non-retryable error for \(code)")
+            } catch HerdrPromptError.retryable {
+                Issue.record("\(code) must not be retried")
+            } catch HerdrPromptError.blocked {
+                Issue.record("\(code) must not be classified as blocked")
+            } catch AntigravityError.cliFailed {
+                // Expected.
+            }
+        }
+
+        // Pre-delivery spawn failures map to cliLaunch; timeouts stay non-retried.
+        let launchFailure = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, _, _ in throw CoreError.launch("spawn failed") }
+        )
+        do {
+            try await launchFailure.submitPrompt(paneID: "p1", text: "Continue")
+            Issue.record("Expected AntigravityError.cliLaunch")
+        } catch AntigravityError.cliLaunch {
+            // Expected.
+        }
+
+        let timeoutFailure = AntigravityHerdrRestarter(
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, _, _ in throw CoreError.timeout(seconds: 15) }
+        )
+        do {
+            try await timeoutFailure.submitPrompt(paneID: "p1", text: "Continue")
+            Issue.record("Expected CoreError.timeout")
+        } catch CoreError.timeout {
+            // Expected.
+        }
+    }
+
+    @Test("Quota guard rejects drafts in idle/done/error states and non-quota prose/diff lines")
+    func quotaGuardRejectsDraftsAndProseLines() async throws {
+        let prose = """
+        + Quota limit reached
+        - account: decoy
+        • account: bullet-decoy
+        See docs: quota limit reached
+        error: note about resource_exhausted port 4290
+        error: discussing resource_exhausted in docs, status 429
+        {"note":"saw resource_exhausted code 429"}
+        see resource_exhausted: code 429
+        """
+        let snap = AntigravityHerdrRestarter.parsePaneSnapshotDetails(prose)
+        #expect(!snap.quotaBlocked)
+        #expect(snap.accountShortName == nil)
+
+        let agy16Approval = AntigravityHerdrRestarter.parsePaneSnapshotDetails("⚠ Approval Required\n> Yes, grant permission for bash\nQuota limit reached")
+        #expect(agy16Approval.approvalPending)
+
+        let anchoredError = AntigravityHerdrRestarter.parsePaneSnapshotDetails("rpc error: RESOURCE_EXHAUSTED, code = 429")
+        #expect(anchoredError.quotaBlocked)
+        let apiError = AntigravityHerdrRestarter.parsePaneSnapshotDetails("api error: code = 429, status = RESOURCE_EXHAUSTED")
+        #expect(apiError.quotaBlocked)
+
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("conv-draft", home: home)
+        let agentsJSON = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"done","has_pending_input":true,"agent_session":{"value":"conv-draft"}},{"pane_id":"p2","agent":"agy","status":"waiting_for_input","has_pending_input":true,"agent_session":{"value":"conv-draft"}},{"pane_id":"p3","agent":"agy","status":"error","has_pending_input":true,"agent_session":{"value":"conv-draft"}},{"pane_id":"p4","agent":"agy","status":"working","has_pending_input":true,"agent_session":{"value":"conv-draft"}}]}}"#
+        let ctrlCSent = OSAllocatedUnfairLock(initialState: false)
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] { return ProcessResult(status: 0, stdout: Data(agentsJSON.utf8), stderr: Data()) }
+                if args.prefix(2) == ["pane", "read"] {
+                    return ProcessResult(status: 0, stdout: Data("Quota limit reached\nUpgrade to keep going".utf8), stderr: Data())
+                }
+                if args.starts(with: ["pane", "process-info"]) { return foregroundAgyProcess }
+                if args.contains("ctrl+c") { ctrlCSent.withLock { $0 = true } }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let inspected = await restarter.inspectAgyPanes()
+        #expect(inspected.panes.count == 4)
+        #expect(inspected.panes.allSatisfy { !$0.isQuotaBlocked })
+
+        // Even with a stale isQuotaBlocked flag, stopAgyPanes refuses panes with pending input/drafts.
+        let stopped = await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "conv-draft", status: "done", hasPendingInput: true, isQuotaBlocked: true)],
+            allowInterruptWorking: true
+        )
+        #expect(stopped.restartedPanes.isEmpty)
+        #expect(!ctrlCSent.withLock { $0 })
+    }
+
+    @Test("SIGTERM escalation updates status to working and preserves live mode when footer scrolls away")
+    func sigtermUpdatesStatusAndKeepsLiveMode() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("conv-sig", home: home)
+        let signaled = OSAllocatedUnfairLock(initialState: false)
+        let listCalls = OSAllocatedUnfairLock(initialState: 0)
+        var restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let count = listCalls.withLock { $0 += 1; return $0 }
+                    if signaled.withLock({ $0 }) {
+                        return ProcessResult(status: 0, stdout: Data(#"{"result":{"agents":[]}}"#.utf8), stderr: Data())
+                    }
+                    // Transition idle -> working only at SIGTERM escalation (after initial + 2 ctrl+c checks + waitForExit poll).
+                    let status = count >= 5 ? "working" : "idle"
+                    let body = #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"\#(status)","agent_session":{"value":"conv-sig"}}]}}"#
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args.starts(with: ["pane", "process-info"]) {
+                    let json = #"{"result":{"process_info":{"pane_id":"p1","foreground_processes":[{"pid":4242,"argv0":"agy","argv":["agy","--mode","plan"]}]}}}"#
+                    return ProcessResult(status: 0, stdout: Data(json.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    return ProcessResult(status: 0, stdout: Data("some output without mode badge".utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in },
+            exitPollAttempts: 1
+        )
+        restarter.processIdentity = { _ in
+            signaled.withLock { $0 } ? .exited : .running(path: "/Users/x/.local/bin/agy", seconds: 1, microseconds: 1)
+        }
+        restarter.sendSignal = { _, _ in
+            signaled.withLock { $0 = true }
+            return true
+        }
+        let result = await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "conv-sig", status: "idle", executionMode: "auto")],
+            allowInterruptWorking: true,
+            shouldEscalate: { true }
+        )
+        #expect(result.restartedPanes.first?.status == "working")
+        #expect(result.restartedPanes.first?.executionMode == "auto")
+
+        // Explicit manual review observed on inspect must not fall back to argv --dangerously-skip-permissions.
+        let manualCalls = OSAllocatedUnfairLock(initialState: 0)
+        var manualRestarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    let count = manualCalls.withLock { $0 += 1; return $0 }
+                    let body = count <= 4
+                        ? #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","status":"idle","agent_session":{"value":"conv-sig"}}]}}"#
+                        : #"{"result":{"agents":[]}}"#
+                    return ProcessResult(status: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if args.starts(with: ["pane", "process-info"]) {
+                    let json = #"{"result":{"process_info":{"pane_id":"p1","foreground_processes":[{"pid":4243,"argv0":"agy","argv":["agy","--dangerously-skip-permissions"]}]}}}"#
+                    return ProcessResult(status: 0, stdout: Data(json.utf8), stderr: Data())
+                }
+                if args.prefix(2) == ["pane", "read"] {
+                    let count = manualCalls.withLock { $0 }
+                    let text = count == 1 ? "manual review · gemini-3-pro" : "scrolled output without mode badge"
+                    return ProcessResult(status: 0, stdout: Data(text.utf8), stderr: Data())
+                }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in },
+            exitPollAttempts: 1
+        )
+        manualRestarter.processIdentity = { _ in .running(path: "/Users/x/.local/bin/agy", seconds: 1, microseconds: 1) }
+        let inspectedManual = await manualRestarter.inspectAgyPanes()
+        #expect(inspectedManual.panes.first?.executionMode == nil)
+        #expect(inspectedManual.panes.first?.modeExplicitlyManual == true)
+        let stoppedManual = await manualRestarter.stopAgyPanes(inspectedManual.panes, allowInterruptWorking: true)
+        #expect(stoppedManual.restartedPanes.first?.executionMode == nil)
+    }
+
+    @Test("Missing child conversation DB does not block restarting the root pane")
+    func missingChildDatabaseIsIgnored() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = UUID().uuidString
+        let missingChild = UUID().uuidString
+        try createConversationDatabase(root, home: home)
+        let dir = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(root)/.system_generated/subagents")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"conversationId":"\#(missingChild)"}"#.utf8).write(to: dir.appendingPathComponent("\(missingChild).json"))
+        let restarter = AntigravityHerdrRestarter(homeDirectory: home)
+        let work = restarter.backgroundWork(in: AntigravityHerdrPane(paneID: "p1", conversationID: root))
+        #expect(work.blockReason == nil)
+    }
 }

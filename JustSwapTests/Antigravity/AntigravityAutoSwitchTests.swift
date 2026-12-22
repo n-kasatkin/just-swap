@@ -34,6 +34,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     }
 
     var probeUsage: AntigravityUsage?
+    var probeError: Error?
     var restartDuringProbe: Int32?
     private var isolatedCalls = 0
     private var liveCalls = 0
@@ -53,6 +54,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     func usageJSON() async throws -> AntigravityUsage {
         lock.withLock { liveCalls += 1 }
         if let restartDuringProbe { setRunningPIDs([restartDuringProbe]) }
+        if let probeError { throw probeError }
         if let probeUsage { return probeUsage }
         throw AntigravityError.cliFailed(status: 1, message: "unexpected live probe in unit test")
     }
@@ -553,5 +555,151 @@ struct AntigravityAutoSwitchTests {
         #expect(h.cli.liveProbeCount() == 2)
         #expect((try await h.vault.loadState()).activeAccountNumber == 2)
         #expect((await h.herdr.recordedStopCalls()).count == 1)
+    }
+
+    @Test("Watchdog retries the same 429 signal after a transient active usage refresh failure")
+    func watchdogRetriesAfterUsageRefreshFailure() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        let logDir = h.dir.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("cli-retry.log")
+
+        let t0 = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 50, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: t0))
+        h.cli.setRunningPIDs([9100])
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-retry", pid: 9100, status: "working")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        h.clock.advance(by: 5)
+        let signalTime = h.clock.now()
+        let c = cal.dateComponents([.month, .day, .hour, .minute, .second], from: signalTime)
+        let line = String(format: "E%02d%02d %02d:%02d:%02d.000000 9100 client.go:1] RESOURCE_EXHAUSTED: code 429\n",
+                          c.month!, c.day!, c.hour!, c.minute!, c.second!)
+        try Data(line.utf8).write(to: logURL)
+        try FileManager.default.setAttributes([.modificationDate: signalTime], ofItemAtPath: logURL.path)
+
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: signalTime) == nil)
+
+        h.cli.probeError = nil
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: signalTime)
+        h.clock.advance(by: 12)
+        let retryOutcome = await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now())
+        guard case .switched(let res) = retryOutcome else {
+            Issue.record("Expected retry switch to slot 2, got \(String(describing: retryOutcome))")
+            return
+        }
+        #expect(res.switchResult.toSlot == 2)
+    }
+
+    @Test("Emits allExhausted even when a third slot is disabled")
+    func allExhaustedIgnoresDisabledSlot() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com", "c@ex.com"])
+        defer { h.cleanup() }
+        try await h.vault.setDisabled(slot: 3, disabled: true)
+        let now = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: now))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: now))
+        await h.seedUsage(email: "c@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: now))
+
+        let events = await h.engine.runTickOnce(skipRefresh: true)
+        #expect(events.contains {
+            if case .allExhausted = $0 { return true }
+            return false
+        })
+    }
+
+    @Test("Watchdog preserves retry backoff when newer 429 entries arrive during defer window")
+    func watchdogKeepsRetryBackoffAcrossNewer429Lines() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        let logDir = h.dir.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("cli-backoff.log")
+
+        let t0 = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 50, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: t0))
+        h.cli.setRunningPIDs([9200])
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        func write429(at date: Date) throws {
+            let c = cal.dateComponents([.month, .day, .hour, .minute, .second], from: date)
+            let line = String(format: "E%02d%02d %02d:%02d:%02d.000000 9200 client.go:1] RESOURCE_EXHAUSTED: code 429\n",
+                              c.month!, c.day!, c.hour!, c.minute!, c.second!)
+            try Data(line.utf8).write(to: logURL)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: logURL.path)
+        }
+
+        h.clock.advance(by: 5)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 1)
+
+        // A newer 429 log entry 2s later must not bypass the 10s defer window.
+        h.clock.advance(by: 2)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 1)
+
+        // Exponential backoff after retry window expires: next retry must wait 20s, not 10s.
+        h.clock.advance(by: 10)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 2)
+
+        h.clock.advance(by: 12)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 2)
+    }
+
+    @Test("Newer 429 entries do not reset watchdog unconfirmed counter")
+    func watchdogConsumesRepeatedUnconfirmedNewer429s() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        let logDir = h.dir.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("cli-unconf.log")
+
+        let t0 = h.clock.now()
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 20, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0))
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: t0))
+        h.cli.setRunningPIDs([9300])
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 20, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: t0)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        func write429(at date: Date) throws {
+            let c = cal.dateComponents([.month, .day, .hour, .minute, .second], from: date)
+            let line = String(format: "E%02d%02d %02d:%02d:%02d.000000 9300 client.go:1] RESOURCE_EXHAUSTED: code 429\n",
+                              c.month!, c.day!, c.hour!, c.minute!, c.second!)
+            try Data(line.utf8).write(to: logURL)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: logURL.path)
+        }
+
+        h.clock.advance(by: 5)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 1)
+
+        // Newer 429 after 15s defer still counts as the 2nd unconfirmed check and consumes the signal.
+        h.clock.advance(by: 16)
+        try write429(at: h.clock.now())
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 2)
+
+        // Same signal is now consumed; advancing time must not probe again.
+        h.clock.advance(by: 60)
+        #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
+        #expect(h.cli.liveProbeCount() == 2)
     }
 }

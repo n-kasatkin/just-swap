@@ -154,6 +154,12 @@ public actor AntigravityAutoSwitchEngine {
 
     private var state: PersistedState
     private var lastWatchdogEventDate: Date
+    private var lastWatchdogRetryAt: Date?
+    private var watchdogUnconfirmedCount = 0
+    private var watchdogRetryAttempts = 0
+    private var watchdogRetryActiveSlot: Int?
+    private var watchdogRetryActiveEmail: String?
+    private var lastWatchdogErrorMessage: String?
     private var automaticEnabled = true
     private var evaluationInFlight = false
     private var watchdogEvictedAtBySlot: [Int: Date] = [:]
@@ -250,6 +256,7 @@ public actor AntigravityAutoSwitchEngine {
         case .switched, .noChange(reason: "already-active"):
             // A quota error from the previous account must not evict the new one.
             lastWatchdogEventDate = max(lastWatchdogEventDate, now().addingTimeInterval(0.001))
+            resetWatchdogRetryState()
         default: break
         }
         return outcome
@@ -290,27 +297,66 @@ public actor AntigravityAutoSwitchEngine {
             return nil
         }
 
-        // Advance watermark monotonically so the same log line never triggers twice.
-        lastWatchdogEventDate = max(
-            lastWatchdogEventDate,
-            max(signal.detectedAt, checkNow).addingTimeInterval(0.001)
-        )
+        if let retryAt = lastWatchdogRetryAt, checkNow < retryAt {
+            return nil
+        }
+        // Keep unconfirmed/backoff counters intact so repeated 429 lines cannot defeat
+        // the cap or hammer active usage refresh.
 
-        let watermark = lastWatchdogEventDate
+        func deferSignal(baseSeconds: TimeInterval = 10, maxSeconds: TimeInterval = 300) {
+            let delay = min(maxSeconds, baseSeconds * pow(2.0, Double(min(watchdogRetryAttempts, 5))))
+            watchdogRetryAttempts += 1
+            lastWatchdogRetryAt = checkNow.addingTimeInterval(delay)
+        }
+
+        func consumeSignal() {
+            lastWatchdogEventDate = max(
+                lastWatchdogEventDate,
+                max(signal.detectedAt, checkNow).addingTimeInterval(0.001)
+            )
+            resetWatchdogRetryState()
+        }
+
         let settings = (try? await vault.loadSettings()) ?? .defaults
         guard var roster = try? await usageService.listAccounts(),
               let initialActive = roster.activeAccount else {
+            deferSignal()
             return nil
         }
+        if let trackedSlot = watchdogRetryActiveSlot,
+           trackedSlot != initialActive.number || watchdogRetryActiveEmail != initialActive.email {
+            resetWatchdogRetryState()
+        }
+        watchdogRetryActiveSlot = initialActive.number
+        watchdogRetryActiveEmail = initialActive.email
 
         // Force-refresh active slot and refresh due/eligible candidates via isolated probing.
         // Old terminals can still report 429s after a manual switch.
-        guard let current = try? await usageService.refreshSlot(initialActive.number, force: true),
-              current.email == initialActive.email, current.usageError == nil, let usage = current.usage,
-              AntigravitySwitchMath.bindingBucket(
-                for: usage, pool: settings.pool, threshold: current.threshold ?? settings.threshold,
-                weeklyThreshold: settings.weeklyThreshold, scale: settings.threshold
-              )?.over == true else { return nil }
+        guard let current = try? await usageService.refreshSlot(initialActive.number, force: true) else {
+            deferSignal()
+            return nil
+        }
+        guard current.email == initialActive.email else {
+            resetWatchdogRetryState()
+            return nil
+        }
+        guard current.usageError == nil, let usage = current.usage else {
+            deferSignal()
+            return nil
+        }
+        guard AntigravitySwitchMath.bindingBucket(
+            for: usage, pool: settings.pool, threshold: current.threshold ?? settings.threshold,
+            weeklyThreshold: settings.weeklyThreshold, scale: settings.threshold
+        )?.over == true else {
+            watchdogUnconfirmedCount += 1
+            if watchdogUnconfirmedCount >= 2 {
+                consumeSignal()
+            } else {
+                lastWatchdogRetryAt = checkNow.addingTimeInterval(15)
+            }
+            return nil
+        }
+        let watermark = lastWatchdogEventDate
         for acct in roster.accounts where acct.number != initialActive.number
             && acct.isEnabled
             && acct.quarantine == nil
@@ -323,6 +369,7 @@ public actor AntigravityAutoSwitchEngine {
         roster = (try? await usageService.listAccounts()) ?? roster
 
         guard let active = roster.activeAccount, active.number == initialActive.number, active.email == initialActive.email else {
+            resetWatchdogRetryState()
             return nil
         }
 
@@ -419,6 +466,7 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         guard let target = chosen else {
+            consumeSignal()
             let msg = "Quota exhaustion detected (\(signal.reason)), but no healthy alternative slot is available; leaving sessions untouched"
             await vault.appendLog(level: "WARNING", message: msg)
             _ = await publish(.noSwitch(
@@ -433,8 +481,14 @@ public actor AntigravityAutoSwitchEngine {
             level: "INFO",
             message: "Quota exhaustion detected (\(signal.reason)); requesting emergency switch to slot \(target.account.number)"
         )
-        guard await canEvaluateAutomaticSwitch(), watermark == lastWatchdogEventDate,
-              Set(cli.runningAgyPIDs()) == initialPIDs else { return nil }
+        guard await canEvaluateAutomaticSwitch(), Set(cli.runningAgyPIDs()) == initialPIDs else {
+            deferSignal()
+            return nil
+        }
+        guard watermark == lastWatchdogEventDate else {
+            resetWatchdogRetryState()
+            return nil
+        }
         let outcome = await coordinator.requestSwitch(
             toSlot: target.account.number,
             source: .automatic(trigger: "quota-exhausted"),
@@ -444,6 +498,7 @@ public actor AntigravityAutoSwitchEngine {
 
         switch outcome {
         case .switched(let coordinated):
+            consumeSignal()
             _ = await recordAutomaticSwitch(
                 coordinated: coordinated,
                 trigger: "quota-exhausted",
@@ -452,19 +507,29 @@ public actor AntigravityAutoSwitchEngine {
                 leftRawHeadroom: activeRawHeadroom
             )
         case .supersededByManual:
+            consumeSignal()
             _ = await publish(.noSwitch(
                 timestamp: checkNow,
                 reason: "manual-pending",
                 detail: "Manual switch is pending"
             ))
         case .noChange(let reason):
+            if reason == "commit-in-progress" || reason == "recovery-in-progress" || reason == "cancelled" {
+                deferSignal()
+            } else {
+                consumeSignal()
+            }
             _ = await publish(.noSwitch(
                 timestamp: checkNow,
                 reason: reason,
                 detail: nil
             ))
         case .failed(let message):
-            _ = await publish(.error(timestamp: now(), message: message))
+            deferSignal()
+            if lastWatchdogErrorMessage != message {
+                lastWatchdogErrorMessage = message
+                _ = await publish(.error(timestamp: now(), message: message))
+            }
         }
 
         return outcome
@@ -947,7 +1012,7 @@ public actor AntigravityAutoSwitchEngine {
         guard let target = chosen else {
             await coordinator.cancelPendingAutomaticSwitch(reason: noSwitchReason ?? "no-candidate")
             let allExhausted = activeExhausted
-                && candidates.count == evaluatedAll.count - 1
+                && candidates.count == peers.count
                 && candidates.allSatisfy { ($0.rawHeadroom ?? 0) <= 0 }
             if allExhausted {
                 let earliest = evaluatedAll
@@ -1014,6 +1079,7 @@ public actor AntigravityAutoSwitchEngine {
             lastWatchdogEventDate,
             max(timestamp, now()).addingTimeInterval(0.001)
         )
+        resetWatchdogRetryState()
         if trigger == "quota-exhausted", let leftSlot {
             watchdogEvictedAtBySlot[leftSlot] = timestamp
         }
@@ -1033,6 +1099,15 @@ public actor AntigravityAutoSwitchEngine {
             toEmail: coordinated.switchResult.toEmail,
             warnings: coordinated.warnings
         ))
+    }
+
+    private func resetWatchdogRetryState() {
+        lastWatchdogRetryAt = nil
+        watchdogUnconfirmedCount = 0
+        watchdogRetryAttempts = 0
+        watchdogRetryActiveSlot = nil
+        watchdogRetryActiveEmail = nil
+        lastWatchdogErrorMessage = nil
     }
 
     private func publish(_ event: AntigravityAutoEvent) async -> AntigravityAutoEvent {

@@ -702,14 +702,17 @@ public actor AntigravityUsageService {
                 now: finishedNow
             )
             await logUsageLine(email: target.email, usage: enriched)
+        } catch is CancellationError {
+            await store.releaseLease(email: target.email, owner: leaseOwner)
+            throw CancellationError()
         } catch {
             await store.releaseLease(email: target.email, owner: leaseOwner)
             let finishedNow = now()
             let msg = error.localizedDescription
             let lower = msg.lowercased()
             let hasVerificationURL = AntigravityHealth.extractVerificationURL(from: msg) != nil
-            let is429 = !hasVerificationURL && (lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("resource_exhausted"))
-            let isAuth = !hasVerificationURL && (lower.contains("invalid_grant") || lower.contains("not signed in") || lower.contains("unauthenticated") || lower.contains("401") || lower.contains("relogin"))
+            let is429 = !hasVerificationURL && (Self.matchesHTTPStatus(429, in: lower) || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("resource_exhausted"))
+            let isAuth = !hasVerificationURL && (lower.contains("invalid_grant") || lower.contains("not signed in") || lower.contains("unauthenticated") || Self.matchesHTTPStatus(401, in: lower) || lower.contains("relogin"))
             let (newlyQuarantined, reason) = await store.recordFailure(
                 email: target.email,
                 error: is429 ? "http-429" : msg,
@@ -768,6 +771,14 @@ public actor AntigravityUsageService {
 
     public nonisolated func readSwitchHistory(limit: Int = 100) -> [AntigravitySwitchRecord] {
         vault.readSwitchHistory(limit: limit)
+    }
+
+    static func matchesHTTPStatus(_ code: Int, in lowercasedText: String) -> Bool {
+        let s = String(code)
+        let pattern = #"(?:(?<![a-z0-9_])(?:http(?:/\d(?:\.\d)?)?|status(?:[-_]?code)?|code|error|returned|got|failed)["']?\s*[:=\-\s]\s*"?"# + s + #"(?![0-9a-z_])|(?<![a-z0-9_])(?:unauthorized|unauthenticated|too\s+many\s+requests|rate[\s_-]*limit(?:ed)?|resource_exhausted|http(?:/\d(?:\.\d)?)?|status|code|error)\s*\("# + s + #"\)|^\s*"# + s + #"(?:\s+(?:unauthorized|unauthenticated|too\s+many\s+requests|resource_exhausted|rate[\s_-]*limit|error)|[:\-]|$))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(lowercasedText.startIndex..<lowercasedText.endIndex, in: lowercasedText)
+        return regex.firstMatch(in: lowercasedText, options: [], range: range) != nil
     }
 
     private func logUsageLine(email: String, usage: AntigravityUsage) async {

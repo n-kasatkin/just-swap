@@ -76,7 +76,7 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
         schedules.contains { $0.step > schedule.step && $0.prompt == schedule.prompt }
     }
 
-    func setUncertainExit(_ paneID: String, commandDuringStop: String? = nil) {
+    func setUncertainExit(_ paneID: String?, commandDuringStop: String? = nil) {
         uncertainExit = paneID
         self.commandDuringStop = commandDuringStop
     }
@@ -338,6 +338,7 @@ private struct CoordinatorHarness {
             herdrRestarter: herdr,
             inFlightSubagents: inFlightSubagents,
             exitGraceAttempts: 5,
+            verificationPollAttempts: 5,
             exitGraceInterval: .milliseconds(1),
             now: { clock.withLock { $0 } }
         )
@@ -1211,6 +1212,332 @@ struct AntigravitySwitchCoordinatorTests {
         } else {
             Issue.record("Expected normal idle switch to succeed, got \(normalOutcome)")
         }
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test("Quota-exhausted switch continues idle and quota-blocked panes")
+    func quotaSwitchContinuesIdleAndQuotaBlockedPanes() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8001, 8002])
+        await h.herdr.setInspection(AntigravityHerdrInspection(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-idle-429", pid: 8001, status: "idle"),
+            AntigravityHerdrPane(paneID: "p2", conversationID: "conv-menu-429", pid: 8002, status: "blocked", hasPendingInput: true, isQuotaBlocked: true),
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        guard case .switched(let res) = outcome else {
+            Issue.record("Expected switch to succeed, got \(outcome)")
+            return
+        }
+        #expect(res.restartedCount == 2)
+        let prompts = await h.herdr.recordedSubmittedPrompts()
+        #expect(Set(prompts.map(\.paneID)) == ["p1", "p2"])
+        #expect(prompts.allSatisfy { $0.text == "Continue" })
+    }
+
+    @Test("Uncertain stop of working pane keeps Continue after 90s deadline when pane turns idle")
+    func uncertainWorkingStopContinuesAfterDeadline() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let working = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-stuck", status: "working")
+        await h.herdr.setInspection(.init(available: true, panes: [working]))
+        await h.herdr.setUncertainExit("p1")
+        let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .failed = outcome else {
+            Issue.record("Expected aborted stop")
+            return
+        }
+
+        h.clock.withLock { $0.addTimeInterval(120) }
+        var idle = working
+        idle.status = "idle"
+        idle.accountEmail = "a@ex.com"
+        await h.herdr.setInspection(.init(available: true, panes: [idle]))
+        await h.coordinator.refreshSessionState()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test("Failed switch does not drop pending awaitingPrompt Continue")
+    func failedSwitchPreservesPendingContinue() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8100])
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-await", pid: 8100, status: "working")
+        ]))
+        // Leave post-resume email unverified so finishResume enters awaitingPrompt.
+        await h.herdr.setPostResumeEmail(nil)
+        _ = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // Switching to a nonexistent slot fails and must not wipe the awaitingPrompt entry.
+        let failed = await h.coordinator.requestSwitch(toSlot: 99, source: .manual)
+        guard case .failed = failed else {
+            Issue.record("Expected failure for invalid slot")
+            return
+        }
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-await", pid: 8100, status: "idle", accountEmail: "b@ex.com")
+        ]))
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await h.coordinator.reconcileAndProcessPending()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test("Retryable Herdr prompt error retains Continue until prompt succeeds")
+    func finishResumeRetriesOnRetryablePromptError() async throws {
+        actor RetryHerdr: AntigravityHerdrRestarting {
+            private let inner: MockHerdrRestarter
+            private var remainingRetryable = 1
+            init(_ inner: MockHerdrRestarter) { self.inner = inner }
+            func inspectAgyPanes() async -> AntigravityHerdrInspection { await inner.inspectAgyPanes() }
+            func backgroundWork(in pane: AntigravityHerdrPane) async -> AntigravityBackgroundWork { await inner.backgroundWork(in: pane) }
+            func hasReplacement(for schedule: AntigravitySchedule) async throws -> Bool { await inner.hasReplacement(for: schedule) }
+            func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult { await inner.resumeAgyPanes(panes) }
+            func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult { await inner.stopAgyPanes(panes) }
+            func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult {
+                await inner.stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking)
+            }
+            func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool, shouldEscalate: @escaping @Sendable () async -> Bool) async -> AntigravityHerdrRestartResult {
+                await inner.stopAgyPanes(panes, allowInterruptWorking: allowInterruptWorking, shouldEscalate: shouldEscalate)
+            }
+            func launchAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult { await inner.launchAgyPanes(panes) }
+            func waitForAgentReady(paneID: String, timeoutMs: Int) async -> Bool { await inner.waitForAgentReady(paneID: paneID, timeoutMs: timeoutMs) }
+            func submitPrompt(paneID: String, text: String) async throws {
+                if remainingRetryable > 0 {
+                    remainingRetryable -= 1
+                    throw HerdrPromptError.retryable("agent_not_ready")
+                }
+                try await inner.submitPrompt(paneID: paneID, text: text)
+            }
+        }
+
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let retryHerdr = RetryHerdr(h.herdr)
+        let coord = AntigravitySwitchCoordinator(
+            vault: h.vault,
+            cli: h.cli,
+            herdrRestarter: retryHerdr,
+            usageStore: nil,
+            exitGraceAttempts: 2,
+            verificationPollAttempts: 2,
+            exitGraceInterval: .milliseconds(10),
+            now: { h.clock.withLock { $0 } }
+        )
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-retry", status: "working")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+
+        _ = await coord.requestSwitch(toSlot: 2, source: .manual)
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await coord.refreshSessionState()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test("Aborted stop stuck on quota menu unfreezes recovery after deadline so next switch succeeds")
+    func stuckQuotaBlockedUncertainStopUnfreezesRecovery() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8200])
+        let quotaPane = AntigravityHerdrPane(
+            paneID: "p1", conversationID: "conv-qstuck", pid: 8200,
+            status: "blocked", hasPendingInput: true, accountEmail: "a@ex.com", isQuotaBlocked: true
+        )
+        await h.herdr.setInspection(.init(available: true, panes: [quotaPane]))
+        await h.herdr.setUncertainExit("p1")
+        let failed = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        guard case .failed = failed else {
+            Issue.record("Expected aborted stop, got \(failed)")
+            return
+        }
+        #expect(await h.coordinator.hasDurableRecovery)
+
+        h.clock.withLock { $0.addTimeInterval(120) }
+        await h.coordinator.refreshSessionState()
+        #expect(!(await h.coordinator.hasDurableRecovery))
+
+        await h.herdr.setUncertainExit(nil)
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        let switched = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        guard case .switched(let res) = switched else {
+            Issue.record("Expected retry switch to succeed, got \(switched)")
+            return
+        }
+        #expect(res.restartedCount == 1)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test("Aborted stop stuck working or non-quota blocked unfreezes recovery past deadline")
+    func stuckWorkingOrApprovalUncertainStopUnfreezesRecovery() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8301, 8302])
+        let working = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-w", pid: 8301, status: "working", accountEmail: "a@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [working]))
+        await h.herdr.setUncertainExit("p1")
+        _ = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        #expect(await h.coordinator.hasDurableRecovery)
+
+        h.clock.withLock { $0.addTimeInterval(120) }
+        await h.coordinator.refreshSessionState()
+        #expect(!(await h.coordinator.hasDurableRecovery))
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+    }
+
+    @Test("Aborted quota switch does not send Continue onto still-exhausted source account")
+    func abortedQuotaSwitchSkipsContinueOnExhaustedSource() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8400])
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-qsrc", pid: 8400, status: "idle", accountEmail: "a@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setUncertainExit("p1")
+        let failed = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        guard case .failed = failed else {
+            Issue.record("Expected aborted stop, got \(failed)")
+            return
+        }
+
+        h.clock.withLock { $0.addTimeInterval(120) }
+        await h.coordinator.refreshSessionState()
+        #expect(!(await h.coordinator.hasDurableRecovery))
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // Exited-pane relaunch path for an aborted quota switch also skips Continue on exhausted source.
+        let h2 = try await CoordinatorHarness()
+        defer { h2.cleanup() }
+        h2.cli.setPIDs([8401])
+        let pane2 = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-qexit", pid: 8401, status: "idle", accountEmail: "a@ex.com")
+        await h2.herdr.setInspection(.init(available: true, panes: [pane2]))
+        await h2.herdr.setUncertainExit("p1")
+        _ = await h2.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        h2.cli.setPIDs([])
+        await h2.herdr.setInspection(.init(available: true, panes: []))
+        await h2.herdr.setPostResumeEmail("a@ex.com")
+        h2.clock.withLock { $0.addTimeInterval(120) }
+        await h2.coordinator.refreshSessionState()
+        #expect(!(await h2.coordinator.hasDurableRecovery))
+        #expect(await h2.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // Stale isQuotaBlocked on a done draft with pending input must not restart the pane.
+        let h3 = try await CoordinatorHarness()
+        defer { h3.cleanup() }
+        h3.cli.setPIDs([8402])
+        let staleDraft = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-stale", pid: 8402, status: "done", hasPendingInput: true, accountEmail: "a@ex.com", isQuotaBlocked: true)
+        await h3.herdr.setInspection(.init(available: true, panes: [staleDraft]))
+        await h3.herdr.setPostResumeEmail("b@ex.com")
+        let switched = await h3.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .switched(let res) = switched else {
+            Issue.record("Expected switch leaving stale draft open, got \(switched)")
+            return
+        }
+        #expect(res.restartedCount == 0)
+        #expect((await h3.herdr.recordedStopCalls()).isEmpty)
+    }
+
+    @Test("Committed switch preserves awaitingPrompt record for panes skipped during switch")
+    func committedSwitchKeepsSkippedAwaitingPrompt() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8501, 8502])
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-skip-1", pid: 8501, status: "working")
+        ]))
+        await h.herdr.setPostResumeEmail(nil)
+        _ = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+
+        // p1 now has a draft so the next switch skips it; p2 is idle on slot 2.
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-skip-1", pid: 8501, status: "idle", hasPendingInput: true, accountEmail: "b@ex.com"),
+            AntigravityHerdrPane(paneID: "p2", conversationID: "conv-skip-2", pid: 8502, status: "idle", accountEmail: "b@ex.com"),
+        ]))
+        await h.herdr.setPostResumeEmail("a@ex.com")
+        _ = await h.coordinator.requestSwitch(toSlot: 1, source: .manual)
+
+        // Restore slot 2 and clear p1's draft; p1's preserved Continue must still fire.
+        _ = try await h.vault.switchTo(slot: 2)
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-skip-1", pid: 8501, status: "idle", accountEmail: "b@ex.com")
+        ]))
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await h.coordinator.refreshSessionState()
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.paneID) == ["p1"])
+    }
+
+    @Test("Aborted quota relaunch timeout unfreezes recovery without Continue on source account")
+    func abortedQuotaRelaunchTimeoutUnfreezesRecovery() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8601])
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "conv-qrelaunch", pid: 8601, status: "idle", accountEmail: "a@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setUncertainExit("p1")
+        let failed = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "quota-exhausted"))
+        guard case .failed = failed else {
+            Issue.record("Expected aborted stop, got \(failed)")
+            return
+        }
+
+        // Pane exits and relaunches, but checkConversations times out leaving waitForExitUntil == nil and awaitingPrompt == nil.
+        h.cli.setPIDs([])
+        await h.herdr.setInspection(.init(available: true, panes: []))
+        await h.herdr.hideLaunchedPanes()
+        await h.coordinator.refreshSessionState()
+        #expect(await h.coordinator.hasDurableRecovery)
+
+        // Pane later reappears on the still-exhausted source account; recovery must unfreeze without sending Continue.
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.coordinator.refreshSessionState()
+        #expect(!(await h.coordinator.hasDurableRecovery))
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+    }
+
+    @Test("Committed switch timeout with immediately non-idle pane unfreezes recovery and preserves Continue")
+    func committedSwitchTimeoutNonIdleUnfreezesRecovery() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        h.cli.setPIDs([8602])
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-post-nonidle", pid: 8602, status: "working", accountEmail: "a@ex.com")
+        ]))
+        await h.herdr.hideLaunchedPanes()
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        let switched = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+        guard case .switched(let res) = switched else {
+            Issue.record("Expected switch to succeed, got \(switched)")
+            return
+        }
+        #expect(res.failedPaneIDs == ["p1"])
+        #expect(await h.coordinator.hasDurableRecovery)
+
+        // While the pane is idle before retry.next elapses, recovery must stay active (do not set awaitingPrompt).
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-post-nonidle", pid: 8603, status: "idle", accountEmail: "b@ex.com")
+        ]))
+        await h.coordinator.refreshSessionState()
+        #expect(await h.coordinator.hasDurableRecovery)
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // Pane becomes visible immediately in a non-idle state before retry.next elapses.
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-post-nonidle", pid: 8603, status: "working", accountEmail: "b@ex.com")
+        ]))
+        await h.coordinator.refreshSessionState()
+        #expect(!(await h.coordinator.hasDurableRecovery))
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        // Once the pane turns idle and retry delay elapses, Continue still fires.
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "conv-post-nonidle", pid: 8603, status: "idle", accountEmail: "b@ex.com")
+        ]))
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await h.coordinator.refreshSessionState()
         #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
     }
 }

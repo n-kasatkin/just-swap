@@ -34,10 +34,11 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
     }
 
     private static func read(
-        cliDirectory: URL, conversationID: String, after: Int?
+        cliDirectory: URL, conversationID: String, after: Int?, retryOnWAL: Bool = true
     ) throws -> AntigravityBackgroundWork {
         guard conversationID.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { throw CocoaError(.fileReadInvalidFileName) }
         let path = cliDirectory.appendingPathComponent("conversations/\(conversationID).db").path
+        guard FileManager.default.fileExists(atPath: path) else { throw CocoaError(.fileReadNoSuchFile) }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         // macOS SQLite can refuse a read-only WAL database with no sidecars.
@@ -46,13 +47,23 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
         let closed = !FileManager.default.fileExists(atPath: wal)
         let name = closed ? URL(fileURLWithPath: path).absoluteString + "?immutable=1" : path
         guard sqlite3_open_v2(name, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            if closed && retryOnWAL && FileManager.default.fileExists(atPath: wal) {
+                return try read(cliDirectory: cliDirectory, conversationID: conversationID, after: after, retryOnWAL: false)
+            }
             throw CocoaError(.fileReadUnknown)
         }
-        let filter = after.map { "idx > \($0)" } ?? "(status IS NULL OR status NOT IN (3, 6))"
+        // CortexStepStatus in agy 1.6.2: UNSPECIFIED=0, PENDING=1, RUNNING=2, DONE=3, INVALID=4,
+        // CLEARED=5, CANCELED=6, ERROR=7, GENERATING=8, WAITING=9, HALTED=10, QUEUED=11, INTERRUPTED=12.
+        let filter = after.map { "idx > \($0)" } ?? "(status IS NULL OR status NOT IN (3, 4, 5, 6, 7, 10, 12))"
         let sql = "SELECT idx, status, metadata, task_details, (SELECT max(idx) FROM steps) FROM steps WHERE task_details IS NOT NULL AND \(filter) ORDER BY idx"
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw CocoaError(.fileReadUnknown) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            if closed && retryOnWAL && FileManager.default.fileExists(atPath: wal) {
+                return try read(cliDirectory: cliDirectory, conversationID: conversationID, after: after, retryOnWAL: false)
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
         func blob(_ column: Int32) -> Data {
             guard let pointer = sqlite3_column_blob(statement, column) else { return Data() }
             return Data(bytes: pointer, count: Int(sqlite3_column_bytes(statement, column)))
@@ -62,13 +73,23 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_DONE:
-                if closed && FileManager.default.fileExists(atPath: wal) { throw CocoaError(.fileReadUnknown) }
+                if closed && FileManager.default.fileExists(atPath: wal) {
+                    if retryOnWAL {
+                        return try read(cliDirectory: cliDirectory, conversationID: conversationID, after: after, retryOnWAL: false)
+                    }
+                    throw CocoaError(.fileReadUnknown)
+                }
                 return work
             case SQLITE_ROW: break
-            default: throw CocoaError(.fileReadUnknown)
+            default:
+                if closed && retryOnWAL && FileManager.default.fileExists(atPath: wal) {
+                    return try read(cliDirectory: cliDirectory, conversationID: conversationID, after: after, retryOnWAL: false)
+                }
+                throw CocoaError(.fileReadUnknown)
             }
-            guard sqlite3_column_type(statement, 1) == SQLITE_INTEGER,
-                  after != nil || sqlite3_column_int64(statement, 1) == 2 else { throw CocoaError(.fileReadCorruptFile) }
+            guard sqlite3_column_type(statement, 1) == SQLITE_INTEGER else { throw CocoaError(.fileReadCorruptFile) }
+            let status = sqlite3_column_int64(statement, 1)
+            if after == nil && ![1, 2, 8, 9, 11].contains(status) { continue }
             let step = Int(sqlite3_column_int64(statement, 0))
             let metadata = try Fields(blob(2))
             let tool = try Fields(metadata.bytes[4] ?? Data())
@@ -83,12 +104,30 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
                   args.CronExpression?.isEmpty != true, (args.DurationSeconds ?? 1) > 0,
                   (args.MaxIterations ?? 1) > 0,
                   let timestamp = task.bytes[8], let seconds = try Fields(timestamp).numbers[1] else {
+                if after == nil && status != 2 {
+                    work.commands.append("\(conversationID)/task-\(step)")
+                    continue
+                }
                 throw CocoaError(.fileReadCorruptFile)
             }
             var remaining = args.MaxIterations
             if after == nil, args.DurationSeconds != nil || remaining != nil {
-                guard let id = task.bytes[1], !id.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-                let delivered = try tickCount(db, step: step, taskID: id)
+                guard let id = task.bytes[1], !id.isEmpty else {
+                    if status != 2 {
+                        work.commands.append("\(conversationID)/task-\(step)")
+                        continue
+                    }
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let delivered: Int
+                do {
+                    delivered = try tickCount(db, step: step, taskID: id)
+                } catch {
+                    if closed && retryOnWAL && FileManager.default.fileExists(atPath: wal) {
+                        return try read(cliDirectory: cliDirectory, conversationID: conversationID, after: after, retryOnWAL: false)
+                    }
+                    throw error
+                }
                 if let limit = remaining { remaining = max(0, limit - delivered) }
                 if remaining == 0 || (args.DurationSeconds != nil && delivered > 0) { continue }
             }

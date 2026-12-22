@@ -90,4 +90,25 @@ struct AntigravityScheduleTests {
             try AntigravitySchedule.inspect(cliDirectory: cli, conversationID: id)
         }
     }
+
+    @Test("Missing conversation DB throws fileReadNoSuchFile, terminal or unknown statuses are skipped, and pending/waiting stay tracked")
+    func missingDBAndNonRunningStatuses() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        do {
+            _ = try AntigravitySchedule.inspect(cliDirectory: cli, conversationID: id)
+            Issue.record("Expected CocoaError.fileReadNoSuchFile")
+        } catch let error as CocoaError {
+            #expect(error.code == .fileReadNoSuchFile)
+        }
+
+        try createConversationDatabase(id, home: home)
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(cli.appendingPathComponent("conversations/\(id).db").path, &db) == SQLITE_OK)
+        let sql = "INSERT INTO steps(idx, status, task_details) VALUES (1,0,X'01'),(2,1,X'01'),(3,4,X'01'),(4,5,X'01'),(5,7,X'01'),(6,9,X'01'),(7,10,X'01'),(8,12,X'01'),(9,99,X'01')"
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        let result = try AntigravitySchedule.inspect(cliDirectory: cli, conversationID: id)
+        #expect(result.schedules.isEmpty)
+        #expect(result.commands == ["\(id)/task-2", "\(id)/task-6"])
+    }
 }

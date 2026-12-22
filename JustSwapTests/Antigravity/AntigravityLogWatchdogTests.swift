@@ -107,6 +107,55 @@ struct AntigravityLogWatchdogTests {
         #expect(AntigravityLogWatchdog.matchExhaustionLine("I1216 13:42:08.501393 request completed 200 OK") == nil)
         #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED transient concurrency burst") == nil)
         #expect(AntigravityLogWatchdog.matchExhaustionLine("HTTP status code 429 backing off") == nil)
-        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED\ncode 429") == nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("statusline: AI: Out of credits") == nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED opcode 429") == nil)
+
+        // Separate glog entries must not cross-match RESOURCE_EXHAUSTED with a later 429 line.
+        let splitLog = logDir.appendingPathComponent("cli-20261216-134210.log")
+        let splitContent = """
+        E1216 13:42:01.000000 1001 client.go:1] RESOURCE_EXHAUSTED transient
+        W1216 13:42:02.000000 1001 client.go:2] HTTP status 429 retrying
+        """
+        try (splitContent + "\n").write(to: splitLog, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: splitLog.path)
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) == nil)
+    }
+
+    @Test("Detects agy 1.6.x quota phrases and multi-line JSON 429 entry")
+    func detectsAgy16PhrasesAndMultilineJSON() throws {
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("third-party quota reached for model") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("Quota limit reached") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("Model quota reached") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("Out of AI credits") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED\n\"status_code\": 429") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED\n\"error\": 429") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED\n\"code\": 429") != nil)
+        #expect(AntigravityLogWatchdog.matchExhaustionLine("RESOURCE_EXHAUSTED\n\"code\": \"429\"") != nil)
+
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("justswap-log-watchdog-ml-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        let logDir = tempHome.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let now = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 16, hour: 13, minute: 42, second: 10
+        )))
+        let logURL = logDir.appendingPathComponent("cli-20261216-134205.log")
+        let entry = """
+        E1216 13:42:05.000000 1001 client.go:88] api error:
+          "status": "RESOURCE_EXHAUSTED",
+          "code":429
+        """
+        try (entry + "\n").write(to: logURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: logURL.path)
+
+        let signal = try #require(AntigravityLogWatchdog(homeDirectory: tempHome).detectRecentExhaustion(
+            since: now.addingTimeInterval(-30), now: now
+        ))
+        #expect(signal.reason.contains("RESOURCE_EXHAUSTED"))
     }
 }

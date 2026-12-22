@@ -100,12 +100,54 @@ public enum AntigravityProcessScanner {
         return pids.sorted()
     }
 
+    private static let leadingValueFlags: Set<String> = [
+        "--add-dir", "--agent", "--effort", "--hub-port", "--input-format",
+        "--json-schema", "--log-file", "--mode", "--model", "--output-format",
+        "--print-timeout", "--project", "--settings", "--conversation", "-r", "--resume",
+    ]
+
+    private static let metadataSubcommands: Set<String> = [
+        "acp", "agent", "agents", "changelog", "conversations", "help",
+        "install", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
+        "remote-control", "server", "update", "version",
+    ]
+
     private static func isProbeOrMetadataInvocation(_ subargs: [String]) -> Bool {
-        guard let first = subargs.first else { return false }
-        if first == "usage" && subargs.contains("--json") { return true }
-        if first == "login" && subargs.contains("--status") { return true }
-        if first == "--version" || first == "-v" || first == "version" || first == "--help" || first == "-h" {
-            return true
+        var i = 0
+        while i < subargs.count {
+            let token = subargs[i]
+            if token == "--" || token == "-i" || token == "--prompt-interactive"
+                || token.hasPrefix("-i=") || token.hasPrefix("--prompt-interactive=") {
+                return false
+            }
+            if token == "--version" || token == "-v" || token == "--help" || token == "-h" {
+                return true
+            }
+            if token == "-p" || token == "--print" || token == "--prompt"
+                || token.hasPrefix("-p=") || token.hasPrefix("--print=") || token.hasPrefix("--prompt=") {
+                return true
+            }
+            if token == "usage" {
+                return true
+            }
+            if token == "login" {
+                let rest = subargs[(i + 1)...]
+                return rest.contains("--status") || rest.contains("--help") || rest.contains("-h")
+            }
+            if metadataSubcommands.contains(token) {
+                return true
+            }
+            if leadingValueFlags.contains(token) {
+                if i + 1 < subargs.count, !subargs[i + 1].hasPrefix("--") {
+                    i += 2
+                    continue
+                }
+            }
+            if token.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            return false
         }
         return false
     }

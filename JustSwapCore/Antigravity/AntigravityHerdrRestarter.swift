@@ -5,6 +5,7 @@ import Foundation
 
 enum HerdrPromptError: Error {
     case blocked
+    case retryable(String)
 }
 
 public struct AntigravityBackgroundWork: Sendable {
@@ -26,6 +27,8 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var extraArgs: [String]
     public var workspaceID: String?
     public var tabLabel: String?
+    public var isQuotaBlocked: Bool
+    var modeExplicitlyManual: Bool?
     var schedules: [AntigravitySchedule]?
     // Only coordinated switches journal work for continuation. Standalone restarts leave this nil.
     var interruptedCommands: [String]?
@@ -42,7 +45,8 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
         executionMode: String? = nil,
         extraArgs: [String] = [],
         workspaceID: String? = nil,
-        tabLabel: String? = nil
+        tabLabel: String? = nil,
+        isQuotaBlocked: Bool = false
     ) {
         self.paneID = paneID
         self.conversationID = conversationID
@@ -56,6 +60,33 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
         self.extraArgs = extraArgs
         self.workspaceID = workspaceID
         self.tabLabel = tabLabel
+        self.isQuotaBlocked = isQuotaBlocked
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case paneID, conversationID, cwd, pid, status, hasPendingInput
+        case accountEmail, accountShortName, executionMode, extraArgs
+        case workspaceID, tabLabel, isQuotaBlocked, modeExplicitlyManual, schedules, interruptedCommands
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        paneID = try c.decode(String.self, forKey: .paneID)
+        conversationID = try c.decodeIfPresent(String.self, forKey: .conversationID)
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        pid = try c.decodeIfPresent(Int32.self, forKey: .pid)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        hasPendingInput = try c.decodeIfPresent(Bool.self, forKey: .hasPendingInput) ?? false
+        accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        accountShortName = try c.decodeIfPresent(String.self, forKey: .accountShortName)
+        executionMode = try c.decodeIfPresent(String.self, forKey: .executionMode)
+        extraArgs = try c.decodeIfPresent([String].self, forKey: .extraArgs) ?? []
+        workspaceID = try c.decodeIfPresent(String.self, forKey: .workspaceID)
+        tabLabel = try c.decodeIfPresent(String.self, forKey: .tabLabel)
+        isQuotaBlocked = try c.decodeIfPresent(Bool.self, forKey: .isQuotaBlocked) ?? false
+        modeExplicitlyManual = try c.decodeIfPresent(Bool.self, forKey: .modeExplicitlyManual)
+        schedules = try c.decodeIfPresent([AntigravitySchedule].self, forKey: .schedules)
+        interruptedCommands = try c.decodeIfPresent([String].self, forKey: .interruptedCommands)
     }
 
     /// True only when Herdr reports an explicit idle state and no pending input, draft, tool, or approval.
@@ -201,6 +232,34 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     private let exitPollAttempts: Int
     private let exitPollInterval: Duration
     private let commandTimeout: TimeInterval
+    private let usesDefaultCommandRunner: Bool
+    private let resumeFlagCache = ResumeFlagCache()
+
+    private final class ResumeFlagCache: @unchecked Sendable {
+        struct Key: Equatable {
+            let path: String
+            let fileSize: UInt64
+            let modificationDate: Date
+        }
+
+        private let lock = NSLock()
+        private var key: Key?
+        private var flag: String?
+
+        func lookup(_ candidate: Key) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard key == candidate else { return nil }
+            return flag
+        }
+
+        func store(_ value: String, for candidate: Key) {
+            lock.lock()
+            defer { lock.unlock() }
+            key = candidate
+            flag = value
+        }
+    }
 
     enum ProcessIdentity: Sendable, Equatable {
         case running(path: String, seconds: UInt64, microseconds: UInt64)
@@ -247,6 +306,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 Self.resolveExecutable(explicitURL: binaryURL, environment: env)
             }
         }
+        self.usesDefaultCommandRunner = (commandRunner == nil)
         if let commandRunner {
             self.commandRunner = commandRunner
         } else {
@@ -286,12 +346,19 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 return AntigravityHerdrInspection(error: "Invalid Herdr agent list")
             }
             for idx in panes.indices {
-                if let snapshot = await readPaneSnapshot(paneID: panes[idx].paneID, using: herdr) {
+                var snapshotModeFound = false
+                if let snapshot = await readPaneSnapshotDetails(paneID: panes[idx].paneID, using: herdr) {
                     if snapshot.modeFound {
                         panes[idx].executionMode = snapshot.mode
+                        panes[idx].modeExplicitlyManual = (snapshot.mode == nil)
+                        snapshotModeFound = true
                     }
                     if snapshot.approvalPending {
                         panes[idx].hasPendingInput = true
+                    }
+                    if snapshot.quotaBlocked && !snapshot.approvalPending
+                        && Self.isQuotaMenuStatus(panes[idx].status, hasPendingInput: panes[idx].hasPendingInput) {
+                        panes[idx].isQuotaBlocked = true
                     }
                     if panes[idx].accountShortName == nil, let shortName = snapshot.accountShortName {
                         panes[idx].accountShortName = shortName
@@ -301,6 +368,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     panes[idx].extraArgs = process.flags
                     panes[idx].pid = process.pid
                     panes[idx].conversationID = process.conversationID
+                    if !snapshotModeFound, let mode = process.executionMode {
+                        panes[idx].executionMode = mode
+                    }
                 }
             }
             resolveParentConversations(in: &panes)
@@ -322,13 +392,19 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 let work = try AntigravitySchedule.inspect(cliDirectory: cliDirectory, conversationID: id)
                 result.schedules += work.schedules
                 result.commands += work.commands
-                let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
+            } catch let error as CocoaError
+                where (error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile) && id != root {
+                // Compacted or deleted subagent conversation DBs should not permanently block restarting the root pane.
+            } catch {
+                return unverifiable
+            }
+            let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
+            do {
                 for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasSuffix(".json") {
                     pending.append(String(name.dropLast(5)))
                 }
             } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
                 // Conversations without subagents have no subagents directory.
-                continue
             } catch {
                 return unverifiable
             }
@@ -449,7 +525,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 $0.paneID == pane.paneID
                     && $0.conversationID == pane.conversationID
                     && (pane.pid == nil || $0.pid == nil || pane.pid == $0.pid)
-                    && Self.canEscalate($0, allowInterruptWorking: allowInterruptWorking)
+                    && Self.canEscalate($0, allowInterruptWorking: allowInterruptWorking, allowQuotaBlocked: allowInterruptWorking && pane.isQuotaBlocked)
             }) else {
                 let reason = allowInterruptWorking
                     ? "Cannot verify active conversation in Herdr pane \(pane.paneID)"
@@ -465,7 +541,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if candidate.workspaceID == nil { candidate.workspaceID = livePane.workspaceID }
             if candidate.tabLabel == nil { candidate.tabLabel = livePane.tabLabel }
 
-            let snapshot = await readPaneSnapshot(
+            let snapshot = await readPaneSnapshotDetails(
                 paneID: candidate.paneID, using: herdr, requireText: shouldEscalate != nil
             )
             if snapshot == nil && (shouldEscalate != nil || !allowInterruptWorking) {
@@ -474,7 +550,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 warnings.append(reason)
                 continue
             }
+            var snapshotModeFound = false
             if let snapshot {
+                candidate.isQuotaBlocked = allowInterruptWorking
+                    && snapshot.quotaBlocked
+                    && !snapshot.approvalPending
+                    && Self.isQuotaMenuStatus(
+                        livePane.status,
+                        hasPendingInput: livePane.hasPendingInput || candidate.hasPendingInput
+                    )
                 if snapshot.approvalPending {
                     candidate.hasPendingInput = true
                     let reason = candidate.blockReason
@@ -485,10 +569,14 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 }
                 if snapshot.modeFound {
                     candidate.executionMode = snapshot.mode
+                    candidate.modeExplicitlyManual = (snapshot.mode == nil)
+                    snapshotModeFound = true
                 }
                 if let shortName = snapshot.accountShortName {
                     candidate.accountShortName = shortName
                 }
+            } else {
+                candidate.isQuotaBlocked = false
             }
             guard let process = await readPaneProcess(candidate, using: herdr) else {
                 let reason = "Cannot verify foreground agy process in Herdr pane \(pane.paneID)"
@@ -498,8 +586,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             }
             candidate.pid = process.pid
             if shouldEscalate != nil, process.pid > 1, process.pid != getpid(),
-               snapshot?.approvalPending == false, !candidate.hasPendingInput,
-               Self.canEscalate(livePane, allowInterruptWorking: allowInterruptWorking) {
+               let snapshot,
+               Self.canEscalateWithSnapshot(
+                   livePane,
+                   snapshot: snapshot,
+                   allowInterruptWorking: allowInterruptWorking,
+                   allowQuotaBlocked: candidate.isQuotaBlocked
+               ) {
                 let identity = processIdentity(process.pid)
                 if case let .running(path, _, _) = identity, Self.isAgyBinaryName(path) {
                     identities[candidate.paneID] = identity
@@ -513,6 +606,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             }
             if !process.flags.isEmpty {
                 candidate.extraArgs = process.flags
+            }
+            if !snapshotModeFound, candidate.executionMode == nil, candidate.modeExplicitlyManual != true, let mode = process.executionMode {
+                candidate.executionMode = mode
             }
             candidates.append(candidate)
         }
@@ -541,18 +637,25 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
         // Inspect the foreground process last. An earlier pane's checks may have taken
         // long enough for the user to reopen this same conversation in a new process.
-        func stillOriginal(_ pane: AntigravityHerdrPane) async -> Bool {
-            if let shouldEscalate, !(await shouldEscalate()) { return false }
+        func stillOriginal(_ pane: AntigravityHerdrPane) async -> AntigravityHerdrPane? {
+            if let shouldEscalate, !(await shouldEscalate()) { return nil }
             guard !Task.isCancelled, let pid = pane.pid,
                   let current = await listAgyPanes(using: herdr),
                   let live = current.first(where: { $0.paneID == pane.paneID }),
                   live.conversationID == pane.conversationID,
                   live.pid == nil || live.pid == pid,
-                  Self.canEscalate(live, allowInterruptWorking: allowInterruptWorking),
-                  await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: shouldEscalate != nil)?.approvalPending == false,
-                  await readPaneProcess(pane, using: herdr)?.pid == pid, !Task.isCancelled else { return false }
-            if let identity = identities[pane.paneID] { return processIdentity(pid) == identity }
-            return shouldEscalate == nil
+                  let snap = await readPaneSnapshotDetails(paneID: pane.paneID, using: herdr, requireText: shouldEscalate != nil),
+                  Self.canEscalateWithSnapshot(
+                      live,
+                      snapshot: snap,
+                      allowInterruptWorking: allowInterruptWorking,
+                      allowQuotaBlocked: pane.isQuotaBlocked
+                  ),
+                  await readPaneProcess(pane, using: herdr)?.pid == pid, !Task.isCancelled else { return nil }
+            if let identity = identities[pane.paneID] {
+                return processIdentity(pid) == identity ? live : nil
+            }
+            return shouldEscalate == nil ? live : nil
         }
 
         var eligible: [AntigravityHerdrPane] = []
@@ -563,12 +666,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 if requireAll { break }
                 continue
             }
-            guard await stillOriginal(pane) else {
+            guard let live = await stillOriginal(pane) else {
                 let reason = "Switch cancelled or agy changed in Herdr pane \(pane.paneID)"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 if requireAll { break }
                 continue
+            }
+            if !live.isVerifiedIdle {
+                pane.status = live.status
             }
             eligible.append(pane)
             _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
@@ -584,7 +690,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 continue
             }
             let pane = eligible[index]
-            guard await stillOriginal(pane) else { continue }
+            guard let live = await stillOriginal(pane) else { continue }
+            if !live.isVerifiedIdle {
+                eligible[index].status = live.status
+            }
             targets.append(index)
             _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
         }
@@ -606,8 +715,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     }
                     guard livePane.conversationID == pane.conversationID,
                           livePane.pid == nil || livePane.pid == pid,
-                          Self.canEscalate(livePane, allowInterruptWorking: allowInterruptWorking),
-                          await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: true)?.approvalPending == false,
+                          let snap = await readPaneSnapshotDetails(paneID: pane.paneID, using: herdr, requireText: true),
+                          Self.canEscalateWithSnapshot(
+                              livePane,
+                              snapshot: snap,
+                              allowInterruptWorking: allowInterruptWorking,
+                              allowQuotaBlocked: pane.isQuotaBlocked
+                          ),
                           await readPaneProcess(pane, using: herdr)?.pid == pid,
                           await shouldEscalate(), !Task.isCancelled else { continue }
                     if let reason = backgroundWorkBlockReason(&eligible[index]) {
@@ -615,6 +729,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                         continue
                     }
                     guard processIdentity(pid) == identity, sendSignal(pid, signal) else { continue }
+                    if !livePane.isVerifiedIdle {
+                        eligible[index].status = livePane.status
+                    }
                     signaled.append(index)
                 }
                 guard !signaled.isEmpty else { break }
@@ -635,9 +752,40 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         )
     }
 
-    private static func canEscalate(_ pane: AntigravityHerdrPane, allowInterruptWorking: Bool) -> Bool {
+    private static func isQuotaMenuStatus(_ status: String?, hasPendingInput: Bool) -> Bool {
+        let normalized = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return normalized == "blocked" || (normalized == "error" && !hasPendingInput)
+    }
+
+    private static func canEscalate(
+        _ pane: AntigravityHerdrPane,
+        allowInterruptWorking: Bool,
+        allowQuotaBlocked: Bool = false
+    ) -> Bool {
+        let normalized = pane.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if allowInterruptWorking && (allowQuotaBlocked || pane.isQuotaBlocked)
+            && isQuotaMenuStatus(pane.status, hasPendingInput: pane.hasPendingInput) {
+            return true
+        }
         guard !pane.hasPendingInput else { return false }
-        return pane.isVerifiedIdle || (allowInterruptWorking && ["working", "running"].contains(pane.status?.lowercased() ?? ""))
+        return pane.isVerifiedIdle || (allowInterruptWorking && ["working", "running", "error"].contains(normalized))
+    }
+
+    private static func canEscalateWithSnapshot(
+        _ live: AntigravityHerdrPane,
+        snapshot: (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool, quotaBlocked: Bool),
+        allowInterruptWorking: Bool,
+        allowQuotaBlocked: Bool
+    ) -> Bool {
+        guard !snapshot.approvalPending else { return false }
+        let normalized = live.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if live.hasPendingInput || normalized == "blocked" {
+            return allowInterruptWorking
+                && allowQuotaBlocked
+                && snapshot.quotaBlocked
+                && isQuotaMenuStatus(live.status, hasPendingInput: live.hasPendingInput)
+        }
+        return canEscalate(live, allowInterruptWorking: allowInterruptWorking, allowQuotaBlocked: false)
     }
 
     private func waitForExits(
@@ -733,15 +881,40 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         guard let herdr = binaryResolver() else {
             throw AntigravityError.cliNotFound("herdr binary not found")
         }
-        let result = try await commandRunner(
-            herdr,
-            ["agent", "prompt", paneID, text],
-            max(commandTimeout, 15.0)
-        )
+        let result: ProcessResult
+        do {
+            result = try await commandRunner(
+                herdr,
+                ["agent", "prompt", paneID, text],
+                max(commandTimeout, 15.0)
+            )
+        } catch let CoreError.launch(message) {
+            throw AntigravityError.cliLaunch(message)
+        }
         guard result.status == 0 else {
-            if result.stderrText.contains("agent_blocked")
-                || String(decoding: result.stdout, as: UTF8.self).contains("agent_blocked") {
-                throw HerdrPromptError.blocked
+            let code = Self.errorField("code", in: result)
+            // Only codes verified pre-delivery in herdr 0.9.5 belong here.
+            // Excluded: agent_launch_pending (rename-only error) and server_unavailable (can follow a dropped post-delivery response).
+            let retryableCodes: Set<String> = [
+                "agent_not_ready", "agent_not_found", "agent_pane_not_found",
+                "agent_pane_busy", "agent_pane_unavailable", "agent_not_running",
+                "pane_not_found",
+            ]
+            if let code {
+                if code == "agent_blocked" {
+                    throw HerdrPromptError.blocked
+                }
+                if retryableCodes.contains(code) {
+                    throw HerdrPromptError.retryable(Self.extractErrorMessage(result))
+                }
+            } else {
+                let combined = result.stderrText + "\n" + String(decoding: result.stdout, as: UTF8.self)
+                if combined.contains("agent_blocked") {
+                    throw HerdrPromptError.blocked
+                }
+                if retryableCodes.contains(where: { combined.contains($0) }) {
+                    throw HerdrPromptError.retryable(Self.extractErrorMessage(result))
+                }
             }
             throw AntigravityError.cliFailed(status: result.status, message: Self.extractErrorMessage(result))
         }
@@ -764,9 +937,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
         guard resolveParents else { return panes }
         for idx in panes.indices where panes[idx].conversationID == nil {
-            let process = await readPaneProcess(panes[idx], using: herdr)
-            panes[idx].conversationID = process?.conversationID
-            panes[idx].pid = process?.pid
+            guard let process = await readPaneProcess(panes[idx], using: herdr) else { continue }
+            panes[idx].conversationID = process.conversationID
+            panes[idx].pid = process.pid
         }
         resolveParentConversations(in: &panes)
         return panes
@@ -814,7 +987,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     // The startup --conversation argument can be stale after switching sessions inside agy.
     private func activeConversationID(pid: Int32) async -> String? {
         guard let result = try? await commandRunner(
-            URL(fileURLWithPath: "/usr/sbin/lsof"), ["-nP", "-a", "-p", String(pid), "-Fn"], min(commandTimeout, 2)
+            URL(fileURLWithPath: "/usr/sbin/lsof"), ["-nP", "-a", "-p", String(pid), "-Fn"], commandTimeout
         ), result.status == 0 else { return nil }
 
         let prefix = "n\(cliDirectory.path)/presence/"
@@ -832,16 +1005,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return id
     }
 
-    private func readPaneSnapshot(
+    private func readPaneSnapshotDetails(
         paneID: String,
         using herdr: URL,
         requireText: Bool = false
-    ) async -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool)? {
-        let timeout = min(commandTimeout, 2.0)
+    ) async -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool, quotaBlocked: Bool)? {
         guard let result = try? await commandRunner(
             herdr,
             ["pane", "read", "--source", "visible", "--lines", "10", paneID],
-            timeout
+            commandTimeout
         ), result.status == 0 else {
             return nil
         }
@@ -850,7 +1022,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             let visible = Self.unwrapPaneReadText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !visible.isEmpty, !visible.hasPrefix("{") else { return nil }
         }
-        return Self.parsePaneStatusSnapshot(raw)
+        return Self.parsePaneSnapshotDetails(raw)
     }
 
     private struct PaneReadEnvelope: Decodable {
@@ -910,6 +1082,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     public static func parsePaneStatusSnapshot(
         _ text: String
     ) -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool) {
+        let d = parsePaneSnapshotDetails(text)
+        return (mode: d.mode, modeFound: d.modeFound, accountShortName: d.accountShortName, approvalPending: d.approvalPending)
+    }
+
+    static func parsePaneSnapshotDetails(
+        _ text: String
+    ) -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool, quotaBlocked: Bool) {
         let plain = stripANSI(unwrapPaneReadText(text))
         let nonEmptyLines = plain
             .split(whereSeparator: \.isNewline)
@@ -917,21 +1096,28 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             .filter { !$0.isEmpty }
 
         var approvalPending = false
+        var quotaBlocked = false
         var detectedMode: String?
         var foundMode = false
         var accountShortName: String?
 
         for trimmed in nonEmptyLines.suffix(6).reversed() {
-            if trimmed.range(of: "[approval required]", options: .caseInsensitive) != nil {
+            let lower = trimmed.lowercased()
+            if lower.contains("[approval required]")
+                || lower.contains("⚠ approval required")
+                || lower.range(of: #"^[›▸>\d.\s•●-]*yes, grant permission\b"#, options: .regularExpression) != nil {
                 approvalPending = true
             }
+            if !quotaBlocked && Self.isQuotaMenuLine(lower) {
+                quotaBlocked = true
+            }
+
+            let hasDot = trimmed.contains("·")
+            let segments = hasDot
+                ? trimmed.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                : [trimmed]
 
             if !foundMode {
-                let hasDot = trimmed.contains("·")
-                let segments = hasDot
-                    ? trimmed.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    : [trimmed]
-
                 for segment in segments {
                     let cleaned = String(segment.drop(while: { !$0.isLetter && !$0.isNumber }))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -967,19 +1153,63 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 }
             }
 
-            if accountShortName == nil, let range = trimmed.range(of: "account:", options: .caseInsensitive) {
-                let after = trimmed[range.upperBound...].drop(while: { $0.isWhitespace })
-                let stopChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "(·|,)"))
-                let name = String(after.prefix(while: { ch in
-                    ch.unicodeScalars.allSatisfy { !stopChars.contains($0) }
-                }))
-                if !name.isEmpty {
-                    accountShortName = name
+            if accountShortName == nil {
+                for segment in segments {
+                    let stripped = segment.drop(while: { $0.isWhitespace || "│┃║|▌▎█".contains($0) })
+                    guard stripped.lowercased().hasPrefix("account:") else { continue }
+                    let after = stripped.dropFirst("account:".count).drop(while: { $0.isWhitespace })
+                    let stopChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "(·|,)"))
+                    let name = String(after.prefix(while: { ch in
+                        ch.unicodeScalars.allSatisfy { !stopChars.contains($0) }
+                    }))
+                    if !name.isEmpty {
+                        accountShortName = name
+                        break
+                    }
                 }
             }
         }
 
-        return (mode: detectedMode, modeFound: foundMode, accountShortName: accountShortName, approvalPending: approvalPending)
+        return (mode: detectedMode, modeFound: foundMode, accountShortName: accountShortName, approvalPending: approvalPending, quotaBlocked: quotaBlocked)
+    }
+
+    private static let resourceExhaustedLineRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:(?:rpc|api|transport)\s+)?(?:error|status)\s*[:=]\s*(?:(?:code|status)\s*[:=]\s*(?:429|resource_exhausted)[\s,;]+)*(?:(?:code|status)\s*[:=]\s*)?(?:429|resource_exhausted)\b|^(?:http(?:/\d(?:\.\d)?)?[\s:-]+)?429\b(?:\s*[:,-]?\s*|\s+(?:too\s+many\s+requests|error)\s*[:,-]?\s*)resource_exhausted\b|^resource_exhausted\b|^\{\s*"(?:error|status|code|message)"\s*:.*\bresource_exhausted\b"#
+    )
+
+    private static func isQuotaMenuLine(_ lower: String) -> Bool {
+        guard !lower.contains("ai: out of credits") else { return false }
+        let stripped = String(lower.drop(while: {
+            $0.isWhitespace || "│┃║▌▎█⚠✕✗×●▸›\u{FE0F}".contains($0)
+        })).trimmingCharacters(in: .whitespaces)
+        if stripped.isEmpty { return false }
+
+        let anchoredPhrases = [
+            "quota limit reached",
+            "model quota reached",
+            "individual quota reached",
+            "third-party quota reached",
+            "upgrade to keep going",
+            "out of ai credits",
+        ]
+        for phrase in anchoredPhrases {
+            if stripped == phrase { return true }
+            if stripped.hasPrefix(phrase) {
+                let rest = stripped.dropFirst(phrase.count)
+                if let next = rest.first, " .:!-—–(,".contains(next) {
+                    return true
+                }
+            }
+        }
+        if let regex = resourceExhaustedLineRegex {
+            let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+            if regex.firstMatch(in: stripped, options: [], range: range) != nil,
+               AntigravityLogWatchdog.containsCode429(in: stripped)
+                   || AntigravityUsageService.matchesHTTPStatus(429, in: stripped) {
+                return true
+            }
+        }
+        return false
     }
 
     public static func resolveExecutable(
@@ -1195,9 +1425,9 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     private func readPaneProcess(
         _ pane: AntigravityHerdrPane, using herdr: URL
-    ) async -> (flags: [String], pid: Int32, conversationID: String?)? {
+    ) async -> (flags: [String], executionMode: String?, pid: Int32, conversationID: String?)? {
         guard let info = try? await commandRunner(
-            herdr, ["pane", "process-info", "--pane", pane.paneID], min(commandTimeout, 2)
+            herdr, ["pane", "process-info", "--pane", pane.paneID], commandTimeout
         ), info.status == 0, let process = Self.foregroundAgy(from: info.stdout, paneID: pane.paneID),
            let pid = (process["pid"] ?? process["foreground_pid"]) as? Int32, pid > 0,
            pane.pid == nil || pane.pid == pid else { return nil }
@@ -1205,7 +1435,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         let args = Self.processArguments(process)
         var id = pane.conversationID
         if id == nil { id = await activeConversationID(pid: pid) }
-        return (Self.extractPreservedFlags(fromArguments: args), pid, id)
+        return (Self.extractPreservedFlags(fromArguments: args), Self.extractExecutionMode(fromArguments: args), pid, id)
     }
 
     private static func isAgyBinaryName(_ raw: String?) -> Bool {
@@ -1249,42 +1479,79 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return agent
     }
 
-    /// Extracts preserved `agy` session flags (`--model`, `--effort`, repeatable `--add-dir`)
-    /// from a shell command line while ignoring flags already managed by resume (`--conversation`,
-    /// `-r`, `--resume`, `--mode`, `--dangerously-skip-permissions`).
+    private static let preservedValueFlags: [String] = [
+        "--model", "--effort", "--agent", "--project", "--settings", "--log-file", "--hub-port", "--json-schema",
+    ]
+    private static let preservedBoolFlags: Set<String> = [
+        "--sandbox", "--no-server", "--server", "--remote-agent", "--remote-control", "--disable-slash-commands", "--hub",
+    ]
+    private static let skippedValueFlags: Set<String> = [
+        "--conversation", "-r", "--resume", "--mode", "-p", "--print", "--prompt",
+        "-i", "--prompt-interactive", "--input-format", "--output-format", "--print-timeout",
+    ]
+
+    private static let promptTextFlags: Set<String> = [
+        "-p", "--print", "--prompt", "-i", "--prompt-interactive",
+    ]
+
+    /// Extracts `--mode` or `--dangerously-skip-permissions` (`"bypass"`) from an argument vector
+    /// as a fallback when the pane footer is scrolled or wrapped.
+    static func extractExecutionMode(fromArguments args: [String]) -> String? {
+        var mode: String?
+        var i = 0
+        while i < args.count {
+            let token = args[i]
+            if token == "--" { break }
+            if token == "--dangerously-skip-permissions" {
+                mode = "bypass"
+            } else if token == "--mode" {
+                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
+                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if ["auto", "accept-edits", "plan"].contains(v) { mode = v }
+                    i += 2
+                    continue
+                }
+            } else if token.hasPrefix("--mode=") {
+                let v = String(token.dropFirst("--mode=".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if ["auto", "accept-edits", "plan"].contains(v) { mode = v }
+            } else if preservedValueFlags.contains(token) || token == "--add-dir" {
+                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
+                    i += 2
+                    continue
+                }
+            } else if skippedValueFlags.contains(token) {
+                if i + 1 < args.count,
+                   (promptTextFlags.contains(token) || !args[i + 1].hasPrefix("-")) {
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+        return mode
+    }
+
+    /// Extracts preserved `agy` session flags from a shell command line while ignoring
+    /// flags already managed by resume (`--conversation`, `-r`, `--resume`, `--mode`,
+    /// `--dangerously-skip-permissions`) and skipping values of non-preserved value flags.
     public static func extractPreservedFlags(fromCommandLine commandLine: String) -> [String] {
         extractPreservedFlags(fromArguments: tokenizeCommandLine(commandLine))
     }
 
-    /// Extracts preserved `agy` session flags (`--model`, `--effort`, repeatable `--add-dir`)
-    /// from an argument vector while ignoring flags already managed by resume.
+    /// Extracts preserved `agy` session flags from an argument vector while ignoring
+    /// flags already managed by resume and stopping at `--`.
     public static func extractPreservedFlags(fromArguments args: [String]) -> [String] {
-        var model: String?
-        var effort: String?
+        var singleValues: [String: String] = [:]
         var addDirs: [String] = []
+        var boolFlags: [String] = []
+        var seenBoolFlags: Set<String> = []
 
         var i = 0
         while i < args.count {
             let token = args[i]
-            if token == "--model" {
-                if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
-                    model = args[i + 1]
-                    i += 2
-                    continue
-                }
-            } else if token.hasPrefix("--model=") {
-                let value = String(token.dropFirst("--model=".count))
-                if !value.isEmpty { model = value }
-            } else if token == "--effort" {
-                if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
-                    effort = args[i + 1]
-                    i += 2
-                    continue
-                }
-            } else if token.hasPrefix("--effort=") {
-                let value = String(token.dropFirst("--effort=".count))
-                if !value.isEmpty { effort = value }
-            } else if token == "--add-dir" {
+            if token == "--" { break }
+
+            if token == "--add-dir" {
                 if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
                     addDirs.append(args[i + 1])
                     i += 2
@@ -1293,9 +1560,23 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             } else if token.hasPrefix("--add-dir=") {
                 let value = String(token.dropFirst("--add-dir=".count))
                 if !value.isEmpty { addDirs.append(value) }
-            } else if token == "--conversation" || token == "-r" || token == "--resume" || token == "--mode" {
-                // Skip managed flag and its separate value token so its value cannot be misread.
-                if i + 1 < args.count, !args[i + 1].hasPrefix("-") {
+            } else if preservedValueFlags.contains(token) {
+                if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
+                    singleValues[token] = args[i + 1]
+                    i += 2
+                    continue
+                }
+            } else if let eq = token.firstIndex(of: "="), preservedValueFlags.contains(String(token[..<eq])) {
+                let flag = String(token[..<eq])
+                let value = String(token[token.index(after: eq)...])
+                if !value.isEmpty { singleValues[flag] = value }
+            } else if preservedBoolFlags.contains(token) {
+                if seenBoolFlags.insert(token).inserted {
+                    boolFlags.append(token)
+                }
+            } else if skippedValueFlags.contains(token) {
+                if i + 1 < args.count,
+                   (promptTextFlags.contains(token) || !args[i + 1].hasPrefix("-")) {
                     i += 2
                     continue
                 }
@@ -1304,15 +1585,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         var preserved: [String] = []
-        if let model {
-            preserved += ["--model", model]
-        }
-        if let effort {
-            preserved += ["--effort", effort]
+        for flag in preservedValueFlags {
+            if let value = singleValues[flag] {
+                preserved += [flag, value]
+            }
         }
         for dir in addDirs {
             preserved += ["--add-dir", dir]
         }
+        preserved += boolFlags
         return preserved
     }
 
@@ -1362,8 +1643,30 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     }
 
     private func resumeFlag() async -> String? {
-        guard let exe = try? agy.resolveExecutable(),
-              let result = try? await commandRunner(exe, ["--help"], min(commandTimeout, 2)),
+        guard let exe = try? agy.resolveExecutable() else { return nil }
+        let cacheKey: ResumeFlagCache.Key?
+        if usesDefaultCommandRunner {
+            let resolvedPath = exe.resolvingSymlinksInPath().path
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
+               let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+               let modDate = attrs[.modificationDate] as? Date {
+                let key = ResumeFlagCache.Key(
+                    path: resolvedPath,
+                    fileSize: fileSize,
+                    modificationDate: modDate
+                )
+                if let cached = resumeFlagCache.lookup(key) {
+                    return cached
+                }
+                cacheKey = key
+            } else {
+                cacheKey = nil
+            }
+        } else {
+            cacheKey = nil
+        }
+
+        guard let result = try? await commandRunner(exe, ["--help"], max(commandTimeout, 10)),
               result.status == 0 else { return nil }
 
         // Accept aliases in option declarations, never flags mentioned only in descriptions.
@@ -1372,7 +1675,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             line.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "=" })
                 .prefix { $0.hasPrefix("-") }
         }
-        return ["--conversation", "--resume", "-r"].first { options.contains(Substring($0)) }
+        guard let resolved = ["--conversation", "--resume", "-r"].first(where: { options.contains(Substring($0)) }) else {
+            return nil
+        }
+        if let cacheKey {
+            resumeFlagCache.store(resolved, for: cacheKey)
+        }
+        return resolved
     }
 
     static func resumeArguments(

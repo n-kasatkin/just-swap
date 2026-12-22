@@ -696,6 +696,39 @@ struct AntigravityVaultTests {
         #expect(recovered.health(for: .gemini).verificationURL == nil)
         #expect(abs((recovered.usage?.gemini.fiveHour?.usedPct ?? -1) - 10.0) < 0.001)
     }
+
+    @Test func macOSKeychainRetriesOnDuplicateItemExit45AndStderr25299() async throws {
+        let calls = NSLockBox(0)
+        let keychain = MacOSAntigravityKeychain(securityRunner: { _, _ in
+            let n = calls.increment()
+            if n == 1 {
+                return ProcessResult(status: 45, stdout: Data(), stderr: Data("errSecDuplicateItem".utf8))
+            }
+            if n == 2 {
+                return ProcessResult(
+                    status: 0,
+                    stdout: Data(),
+                    stderr: Data("security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain.".utf8)
+                )
+            }
+            return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+        })
+        try await keychain.write(service: "gemini", account: "antigravity", value: "go-keyring-base64:e30=")
+        #expect(calls.value == 3)
+    }
+}
+
+private final class NSLockBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+    init(_ value: T) { self.storage = value }
+    var value: T { lock.lock(); defer { lock.unlock() }; return storage }
+    func increment() -> Int where T == Int {
+        lock.lock()
+        defer { lock.unlock() }
+        storage += 1
+        return storage
+    }
 }
 
 private final class IsolatedMockCLI: AntigravityCLIProtocol, @unchecked Sendable {

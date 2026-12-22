@@ -194,4 +194,52 @@ struct AntigravityParsingTests {
         let ordinaryResult = ProcessResult(status: 1, stdout: Data(), stderr: Data(ordinaryStderr.utf8))
         #expect(AntigravityCLI.extractErrorMessage(ordinaryResult) == "connection reset by peer")
     }
+
+    @Test func processScannerExcludesProbesAndServerButKeepsInteractiveAndLogin() {
+        let ps = """
+          101 /Users/x/.local/bin/agy agy --conversation=abc --mode auto
+          102 /Users/x/.local/bin/agy agy --log-file /tmp/a.log usage --json
+          103 /Users/x/.local/bin/agy agy usage --output-format json
+          104 /Users/x/.local/bin/agy agy -p hello
+          105 /Users/x/.local/bin/agy agy server run
+          106 /Users/x/.local/bin/agy agy help usage
+          107 /Users/x/.local/bin/agy agy login
+          108 /Users/x/.local/bin/agy agy login --status
+          109 /Applications/Antigravity.app/Contents/MacOS/Antigravity Antigravity
+          110 /Users/x/.local/bin/agy agy usage
+          111 /Users/x/.local/bin/agy agy --model --print
+          112 /Users/x/.local/bin/agy agy -- --print
+          113 /Users/x/.local/bin/agy agy -i --print
+          114 /Users/x/.local/bin/agy agy --prompt-interactive usage
+          115 /Users/x/.local/bin/agy agy logout
+          116 /Users/x/.local/bin/agy agy -p=hello
+          117 /Users/x/.local/bin/agy agy -i fix usage
+          118 /Users/x/.local/bin/agy agy --prompt-interactive=check server
+          119 /Users/x/.local/bin/agy agy -i debug --print
+          120 /Users/x/.local/bin/agy agy -i=check server
+          121 /Users/x/.local/bin/agy agy --model -i usage
+        """
+        #expect(AntigravityProcessScanner.parsePSOutput(ps) == [101, 107, 112, 113, 114, 117, 118, 119, 120])
+    }
+
+    @Test func httpStatusMatcherAnchors429And401() {
+        #expect(AntigravityUsageService.matchesHTTPStatus(429, in: "http 429 too many requests"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(429, in: #"{"code":429}"#))
+        #expect(AntigravityUsageService.matchesHTTPStatus(429, in: "429 resource_exhausted"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(401, in: "unauthorized (401)"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(401, in: "status: 401"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(401, in: "request failed: 401 unauthorized"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(401, in: "api returned 401"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(429, in: "got 429"))
+        #expect(AntigravityUsageService.matchesHTTPStatus(429, in: #"{"code": "429"}"#))
+
+        #expect(!AntigravityUsageService.matchesHTTPStatus(429, in: "dial tcp 127.0.0.1:4290 refused"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(429, in: "port 429 unreachable"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(429, in: "task-124290 failed"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(429, in: "item (429)"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(429, in: "got 429ms"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(401, in: "request id=401 timed out"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(401, in: "pid 401 exited"))
+        #expect(!AntigravityUsageService.matchesHTTPStatus(401, in: "build (401)"))
+    }
 }

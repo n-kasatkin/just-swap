@@ -260,7 +260,7 @@ public actor AntigravityAutoSwitchEngine {
         guard !evaluationInFlight else { return nil }
         evaluationInFlight = true
         defer { evaluationInFlight = false }
-        return await coordinator.reconcileAndProcessPending()
+        return await coordinator.reconcileAndProcessPending(allowSessionSync: automaticEnabled)
     }
 
     private func canEvaluateAutomaticSwitch() async -> Bool {

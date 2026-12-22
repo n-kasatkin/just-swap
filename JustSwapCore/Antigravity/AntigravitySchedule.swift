@@ -18,7 +18,7 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
         let Prompt: String
     }
 
-    static func inspect(cliDirectory: URL, conversationID: String) throws -> (schedules: [Self], hasOtherWork: Bool) {
+    static func inspect(cliDirectory: URL, conversationID: String) throws -> AntigravityBackgroundWork {
         try read(cliDirectory: cliDirectory, conversationID: conversationID, after: nil)
     }
 
@@ -35,7 +35,7 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
 
     private static func read(
         cliDirectory: URL, conversationID: String, after: Int?
-    ) throws -> (schedules: [Self], hasOtherWork: Bool) {
+    ) throws -> AntigravityBackgroundWork {
         guard conversationID.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { throw CocoaError(.fileReadInvalidFileName) }
         let path = cliDirectory.appendingPathComponent("conversations/\(conversationID).db").path
         var db: OpaquePointer?
@@ -58,13 +58,12 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
             return Data(bytes: pointer, count: Int(sqlite3_column_bytes(statement, column)))
         }
 
-        var schedules = [Self]()
-        var hasOtherWork = false
+        var work = AntigravityBackgroundWork()
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_DONE:
                 if closed && FileManager.default.fileExists(atPath: wal) { throw CocoaError(.fileReadUnknown) }
-                return (schedules, hasOtherWork)
+                return work
             case SQLITE_ROW: break
             default: throw CocoaError(.fileReadUnknown)
             }
@@ -74,7 +73,8 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
             let metadata = try Fields(blob(2))
             let tool = try Fields(metadata.bytes[4] ?? Data())
             guard tool.bytes[2] == Data("schedule".utf8) else {
-                hasOtherWork = true
+                // Only carry task references. Shell arguments can contain secrets or side effects.
+                if after == nil { work.commands.append("\(conversationID)/task-\(step)") }
                 continue
             }
             let task = try Fields(blob(3))
@@ -92,7 +92,7 @@ public struct AntigravitySchedule: Codable, Equatable, Sendable {
                 if let limit = remaining { remaining = max(0, limit - delivered) }
                 if remaining == 0 || (args.DurationSeconds != nil && delivered > 0) { continue }
             }
-            schedules.append(Self(
+            work.schedules.append(Self(
                 conversationID: conversationID, step: step, startedAt: Date(timeIntervalSince1970: Double(seconds)),
                 cron: args.CronExpression, durationSeconds: args.DurationSeconds,
                 remainingIterations: remaining, prompt: args.Prompt, capturedThrough: Int(sqlite3_column_int64(statement, 4))

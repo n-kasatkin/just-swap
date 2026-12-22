@@ -213,7 +213,7 @@ struct AntigravityRunningSessionsCard: View {
                 Text("Running sessions").font(Theme.font(13, .medium))
                 Spacer(minLength: Theme.gap)
             }
-            Text("Manual and automatic switches start immediately. Sessions that cannot be safely resumed stay open on their current account.")
+            Text("Switches interrupt work, including background commands. Autoswitch retries sessions still on another account after 30 seconds.")
                 .font(Theme.font(11))
                 .foregroundStyle(Theme.secondary)
                 .fixedSize(horizontal: false, vertical: true)

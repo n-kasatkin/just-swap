@@ -38,7 +38,7 @@ struct AntigravityScheduleTests {
         """
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
         let result = try AntigravitySchedule.inspect(cliDirectory: cli, conversationID: id)
-        #expect(result.hasOtherWork)
+        #expect(result.commands == ["\(id)/task-5"])
         #expect(result.schedules.count == 2)
         let first = try #require(result.schedules.first)
         #expect(first == AntigravitySchedule(
@@ -74,7 +74,7 @@ struct AntigravityScheduleTests {
         pane.schedules = restarter.backgroundWork(in: pane).schedules
         try #require(pane.schedules?.count == 1)
         try #require(sqlite3_exec(db, "INSERT INTO steps VALUES (2,101,3,NULL,NULL,NULL)", nil, nil, nil) == SQLITE_OK)
-        #expect(restarter.backgroundWorkBlockReason([pane], beforeStop: true) == nil)
+        #expect(restarter.backgroundWorkBlockReason(&pane, beforeStop: true) == nil)
     }
 
     @Test("An unknown background task status prevents interruption")

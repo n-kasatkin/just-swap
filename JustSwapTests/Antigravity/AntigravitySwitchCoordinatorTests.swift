@@ -53,6 +53,7 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
     init(onStop: @escaping @Sendable () -> Void) { self.onStop = onStop }
     private var inspection = AntigravityHerdrInspection(available: true, panes: [])
     private var uncertainExit: String?
+    private var commandDuringStop: String?
     private var hideLaunch = false
 
     private var backgroundWork = false
@@ -67,16 +68,17 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
         schedules = tasks
     }
 
-    func backgroundWork(in pane: AntigravityHerdrPane) -> (schedules: [AntigravitySchedule], blockReason: String?) {
-        (schedules, backgroundWork ? "Command running" : nil)
+    func backgroundWork(in pane: AntigravityHerdrPane) -> AntigravityBackgroundWork {
+        .init(schedules: schedules, commands: backgroundWork ? ["child/task-304"] : [])
     }
 
     func hasReplacement(for schedule: AntigravitySchedule) -> Bool {
         schedules.contains { $0.step > schedule.step && $0.prompt == schedule.prompt }
     }
 
-    func setUncertainExit(_ paneID: String) {
+    func setUncertainExit(_ paneID: String, commandDuringStop: String? = nil) {
         uncertainExit = paneID
+        self.commandDuringStop = commandDuringStop
     }
 
     func hideLaunchedPanes() {
@@ -194,11 +196,16 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
 
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult {
         stopCalls.append((panes.map(\.paneID), allowInterruptWorking))
-        inspection.panes.removeAll { $0.paneID != uncertainExit }
+        let stopped = panes.filter { $0.paneID != uncertainExit }
+        inspection.panes.removeAll { live in stopped.contains { $0.paneID == live.paneID } }
         onStop()
         return AntigravityHerdrRestartResult(
-            restartedPanes: panes.filter { $0.paneID != uncertainExit },
-            failedPanes: inspection.panes.map { .init(pane: $0, reason: "Exit unconfirmed") }
+            restartedPanes: stopped,
+            failedPanes: panes.filter { $0.paneID == uncertainExit }.map {
+                var pane = $0
+                if let commandDuringStop { pane.interruptedCommands = [commandDuringStop] }
+                return .init(pane: pane, reason: "Exit unconfirmed")
+            }
         )
     }
 
@@ -256,6 +263,7 @@ actor MockHerdrRestarter: AntigravityHerdrRestarting {
                 continue
             }
             var updated = pane
+            updated.interruptedCommands = nil
             updated.conversationID = postResumeConversation ?? pane.conversationID
             updated.accountEmail = verifiedEmail
             updated.accountShortName = verifiedShortName
@@ -432,12 +440,13 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
     }
 
-    @Test func addedAccountSwitchesImmediatelyWithoutStoppingBackgroundCommand() async throws {
+    @Test func addedAccountRestoresBackgroundCommandOnIdlePaneImmediately() async throws {
         let h = try await CoordinatorHarness(accounts: ["a@ex.com"])
         defer { h.cleanup() }
         let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle", accountEmail: "a@ex.com")
         await h.herdr.setInspection(.init(available: true, panes: [pane]))
         await h.herdr.setBackgroundWork(true)
+        await h.herdr.setPostResumeEmail("b@ex.com")
         let next = AntigravityCredentialPayload(
             token: .init(accessToken: "new", refreshToken: "new"), idTokenEmail: "b@ex.com"
         )
@@ -448,17 +457,40 @@ struct AntigravitySwitchCoordinatorTests {
         }
         await h.coordinator.requestSwitch(toSlot: captured.number, source: .manual, expectedEmail: captured.email)
         #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
-        #expect(await h.herdr.inspectAgyPanes().panes == [pane])
-        #expect(await h.coordinator.currentState().pendingSwitch == nil)
+        let session = try #require(await h.coordinator.currentState().sessions.first)
+        #expect(session.conversationID == "work")
+        #expect(session.verifiedSlot == captured.number)
+        let prompts = await h.herdr.recordedSubmittedPrompts()
+        #expect(prompts.map(\.paneID) == ["p1"])
+        #expect(prompts.first?.text.contains("child/task-304") == true)
+    }
 
-        await h.herdr.setBackgroundWork(false)
-        await h.coordinator.reconcileAndProcessPending()
-        #expect(await h.herdr.inspectAgyPanes().panes == [pane])
-
-        // Explicit sync remains available after the background command ends.
+    @Test func startupSplitRetriesOnlyMismatchedConversationAfterDelay() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        _ = try await h.vault.switchTo(slot: 2, recordHistory: false)
+        let stale = AntigravityHerdrPane(paneID: "p1", conversationID: "old", status: "running", accountEmail: "a@ex.com")
+        let current = AntigravityHerdrPane(paneID: "p2", conversationID: "new", status: "running", accountEmail: "b@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [stale, current]))
         await h.herdr.setPostResumeEmail("b@ex.com")
-        await h.coordinator.requestSwitch(toSlot: captured.number, source: .manual)
-        #expect(await h.coordinator.currentState().sessions.first?.verifiedSlot == captured.number)
+        let restarted = h.freshCoordinator()
+        await restarted.reconcileOnStartup()
+        await restarted.reconcileAndProcessPending()
+        h.clock.withLock { $0.addTimeInterval(29) }
+        await restarted.reconcileAndProcessPending()
+        #expect(await h.herdr.inspectAgyPanes().panes == [stale, current])
+
+        h.clock.withLock { $0.addTimeInterval(1) }
+        await restarted.reconcileAndProcessPending()
+        let recovered = await restarted.currentState()
+        #expect(recovered.sessions.first { $0.conversationID == "old" }?.verifiedSlot == 2)
+        #expect(await h.herdr.inspectAgyPanes().panes.contains(current))
+
+        await h.herdr.setFailNextResume(true)
+        h.clock.withLock { $0.addTimeInterval(60) }
+        await restarted.reconcileAndProcessPending()
+        #expect(await restarted.currentState().sessions.compactMap(\.verifiedSlot) == [2, 2])
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.paneID) == ["p1"])
     }
 
     @Test func manualSwitchResumesRunningConversationImmediately() async throws {
@@ -505,6 +537,7 @@ struct AntigravitySwitchCoordinatorTests {
         }
         let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "original", pid: 42, status: "idle")
         await interrupted.setInspection(.init(available: true, panes: [pane]))
+        await interrupted.setBackgroundWork(true)
         h.cli.setPIDs([42])
         await h.freshCoordinator(herdr: interrupted).requestSwitch(toSlot: 2, source: .manual)
 
@@ -518,6 +551,8 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(restored.sessions.first?.conversationID == "original")
         #expect(restored.sessions.first?.verifiedSlot == 1)
         #expect(restored.pendingSwitch == nil)
+
+        #expect(await h.herdr.recordedSubmittedPrompts().first?.text.contains("child/task-304") == true)
 
         // User switches and opens a fresh session before the next maintenance tick.
         try await h.vault.switchTo(slot: 3, recordHistory: false)
@@ -576,10 +611,23 @@ struct AntigravitySwitchCoordinatorTests {
         )
 
         #expect((try await h.vault.liveCredentialPayload())?.canonicalEmail == "b@ex.com")
-        let restored = await h.freshCoordinator().reconcileOnStartup()
+        var moved = try #require(await h.herdr.inspectAgyPanes().panes.first)
+        moved.paneID = "replacement"
+        await h.herdr.setInspection(.init(available: true, panes: [moved]))
+        let restarted = h.freshCoordinator()
+        let restored = await restarted.reconcileOnStartup()
         #expect(restored.sessions.first?.conversationID == "original")
         #expect(restored.sessions.first?.state == .actionRequired)
         #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+
+        h.clock.withLock { $0.addTimeInterval(30) }
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await restarted.reconcileAndProcessPending(allowSessionSync: false)
+        #expect(await restarted.currentState().sessions.first?.verifiedSlot == 3)
+        await restarted.reconcileAndProcessPending()
+        #expect(await restarted.currentState().sessions.first?.verifiedSlot == 2)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.paneID) == ["replacement"])
+        #expect(await restarted.hasDurableRecovery == false)
     }
 
     @Test func manualReselectionRestoresFailedLaunchAfterExternalSignIn() async throws {
@@ -652,10 +700,10 @@ struct AntigravitySwitchCoordinatorTests {
     @Test func lateExitRestoresOriginalConversationWithoutSwitching() async throws {
         let h = try await CoordinatorHarness(onStop: { $0.setPIDs([42]) })
         defer { h.cleanup() }
-        let early = AntigravityHerdrPane(paneID: "early", conversationID: "first", pid: 41, status: "idle")
+        let early = AntigravityHerdrPane(paneID: "early", conversationID: "first", pid: 41, status: "working")
         let late = AntigravityHerdrPane(paneID: "late", conversationID: "second", pid: 42, status: "idle")
         await h.herdr.setInspection(.init(available: true, panes: [early, late]))
-        await h.herdr.setUncertainExit("late")
+        await h.herdr.setUncertainExit("late", commandDuringStop: "second/task-305")
         await h.herdr.setPostResumeEmail("a@ex.com")
         let outcome = await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
         guard case .failed = outcome else {
@@ -666,6 +714,7 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(aborted.sessions.first { $0.paneID == "early" }?.verifiedSlot == 1)
         #expect(aborted.sessions.first { $0.paneID == "late" }?.state == .actionRequired)
         #expect(aborted.pendingSwitch == nil)
+        #expect(await h.herdr.recordedSubmittedPrompts().map(\.paneID) == ["early"])
 
         await h.herdr.setInspection(.init(available: true, panes: [early]))
         _ = await h.coordinator.requestSwitch(toSlot: 3, source: .manual)
@@ -679,6 +728,9 @@ struct AntigravitySwitchCoordinatorTests {
         #expect(session.conversationID == "second")
         #expect(session.verifiedSlot == 1)
         #expect(session.state == .verified)
+        let prompts = await h.herdr.recordedSubmittedPrompts()
+        #expect(prompts.map(\.paneID) == ["early", "late"])
+        #expect(prompts.last?.text.contains("second/task-305") == true)
         #expect(restored.pendingSwitch == nil)
         await h.coordinator.cancelPendingSwitch()
         let restarted = h.freshCoordinator()

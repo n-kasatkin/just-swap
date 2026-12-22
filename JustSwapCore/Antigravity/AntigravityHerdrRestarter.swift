@@ -7,6 +7,12 @@ enum HerdrPromptError: Error {
     case blocked
 }
 
+public struct AntigravityBackgroundWork: Sendable {
+    var schedules: [AntigravitySchedule] = []
+    var commands: [String] = []
+    var blockReason: String?
+}
+
 public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var paneID: String
     public var conversationID: String?
@@ -21,6 +27,8 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     public var workspaceID: String?
     public var tabLabel: String?
     var schedules: [AntigravitySchedule]?
+    // Only coordinated switches journal work for continuation. Standalone restarts leave this nil.
+    var interruptedCommands: [String]?
 
     public init(
         paneID: String,
@@ -72,7 +80,7 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
     /// Non-nil when this pane cannot be safely resumed automatically.
     public var blockReason: String? {
         if hasPendingInput {
-            return "Herdr pane \(paneID) has pending input, tool execution, or approval"
+            return "Herdr pane \(paneID) has pending input or approval"
         }
         if !isVerifiedIdle {
             let stateLabel = status?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,7 +149,7 @@ public struct AntigravityHerdrRestartResult: Sendable, Equatable {
 public protocol AntigravityHerdrRestarting: Sendable {
     func inspectAgyPanes() async -> AntigravityHerdrInspection
     func supportsExactResume() async -> Bool
-    func backgroundWork(in pane: AntigravityHerdrPane) async -> (schedules: [AntigravitySchedule], blockReason: String?)
+    func backgroundWork(in pane: AntigravityHerdrPane) async -> AntigravityBackgroundWork
     func hasReplacement(for schedule: AntigravitySchedule) async throws -> Bool
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
@@ -302,20 +310,18 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
     }
 
-    public func backgroundWork(in pane: AntigravityHerdrPane) -> (schedules: [AntigravitySchedule], blockReason: String?) {
-        let unverifiable = "Cannot verify background tasks in Herdr pane \(pane.paneID)"
-        guard let root = pane.conversationID else { return ([], unverifiable) }
+    public func backgroundWork(in pane: AntigravityHerdrPane) -> AntigravityBackgroundWork {
+        let unverifiable = AntigravityBackgroundWork(blockReason: "Cannot verify background tasks in Herdr pane \(pane.paneID)")
+        guard let root = pane.conversationID else { return unverifiable }
         var pending = [root]
         var checked = Set<String>()
-        var schedules: [AntigravitySchedule] = []
-        var hasOtherWork = false
+        var result = AntigravityBackgroundWork()
         while let id = pending.popLast() {
-            guard id.wholeMatch(of: #/[a-zA-Z0-9_-]+/#) != nil else { return ([], unverifiable) }
             guard checked.insert(id).inserted else { continue }
             do {
                 let work = try AntigravitySchedule.inspect(cliDirectory: cliDirectory, conversationID: id)
-                schedules += work.schedules
-                hasOtherWork = hasOtherWork || work.hasOtherWork
+                result.schedules += work.schedules
+                result.commands += work.commands
                 let path = "\(cliDirectory.path)/brain/\(id)/.system_generated/subagents"
                 for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasSuffix(".json") {
                     pending.append(String(name.dropLast(5)))
@@ -324,11 +330,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 // Conversations without subagents have no subagents directory.
                 continue
             } catch {
-                return ([], unverifiable)
+                return unverifiable
             }
         }
-        let reason = hasOtherWork ? "Background commands are still running in Herdr pane \(pane.paneID)" : nil
-        return (schedules, reason)
+        return result
     }
 
     public func hasReplacement(for schedule: AntigravitySchedule) throws -> Bool {
@@ -337,22 +342,27 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     // Only interrupt timers already saved by the coordinator. A tick during preflight
     // changes the remaining count and requires a fresh snapshot.
-    func backgroundWorkBlockReason(_ panes: [AntigravityHerdrPane], beforeStop: Bool = false) -> String? {
-        for pane in panes {
-            let work = backgroundWork(in: pane)
-            if let reason = work.blockReason { return reason }
-            let saved = pane.schedules ?? []
-            // New conversation messages change the replacement watermark, not the timer.
-            let unchanged = work.schedules.allSatisfy { task in
-                saved.contains {
-                    $0.conversationID == task.conversationID && $0.step == task.step
-                        && $0.remainingIterations == task.remainingIterations && $0.startedAt == task.startedAt
-                        && $0.cron == task.cron && $0.durationSeconds == task.durationSeconds && $0.prompt == task.prompt
-                }
+    func backgroundWorkBlockReason(_ pane: inout AntigravityHerdrPane, beforeStop: Bool = false) -> String? {
+        let work = backgroundWork(in: pane)
+        if let reason = work.blockReason { return reason }
+        if !work.commands.isEmpty {
+            guard let captured = pane.interruptedCommands else {
+                return "Background commands are still running in Herdr pane \(pane.paneID)"
             }
-            if !unchanged || (beforeStop && saved.count != work.schedules.count) {
-                return "Schedule changed in Herdr pane \(pane.paneID)"
+            // A subagent may start another command between preflight and shutdown.
+            pane.interruptedCommands = Set(captured).union(work.commands).sorted()
+        }
+        let saved = pane.schedules ?? []
+        // New conversation messages change the replacement watermark, not the timer.
+        let unchanged = work.schedules.allSatisfy { task in
+            saved.contains {
+                $0.conversationID == task.conversationID && $0.step == task.step
+                    && $0.remainingIterations == task.remainingIterations && $0.startedAt == task.startedAt
+                    && $0.cron == task.cron && $0.durationSeconds == task.durationSeconds && $0.prompt == task.prompt
             }
+        }
+        if !unchanged || (beforeStop && saved.count != work.schedules.count) {
+            return "Schedule changed in Herdr pane \(pane.paneID)"
         }
         return nil
     }
@@ -450,6 +460,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             }
 
             candidate.pid = livePane.pid ?? candidate.pid
+            if !livePane.isVerifiedIdle { candidate.status = livePane.status }
             if candidate.cwd == nil { candidate.cwd = livePane.cwd }
             if candidate.workspaceID == nil { candidate.workspaceID = livePane.workspaceID }
             if candidate.tabLabel == nil { candidate.tabLabel = livePane.tabLabel }
@@ -467,7 +478,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 if snapshot.approvalPending {
                     candidate.hasPendingInput = true
                     let reason = candidate.blockReason
-                        ?? "Herdr pane \(candidate.paneID) has pending input, tool execution, or approval"
+                        ?? "Herdr pane \(candidate.paneID) has pending input or approval"
                     blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
                     warnings.append(reason)
                     continue
@@ -517,11 +528,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         // Check the other panes before interrupting the first, then recheck each just before sending.
-        if requireAll, let reason = backgroundWorkBlockReason(Array(candidates.dropFirst()), beforeStop: true) {
-            return AntigravityHerdrRestartResult(
-                blockedPanes: candidates.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
-                warnings: [reason]
-            )
+        if requireAll {
+            for index in candidates.indices.dropFirst() {
+                if let reason = backgroundWorkBlockReason(&candidates[index], beforeStop: true) {
+                    return AntigravityHerdrRestartResult(
+                        blockedPanes: candidates.map { AntigravityHerdrPaneFailure(pane: $0, reason: reason) },
+                        warnings: [reason]
+                    )
+                }
+            }
         }
 
         // Inspect the foreground process last. An earlier pane's checks may have taken
@@ -541,8 +556,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         var eligible: [AntigravityHerdrPane] = []
-        for pane in candidates {
-            if let reason = backgroundWorkBlockReason([pane], beforeStop: true) {
+        for var pane in candidates {
+            if let reason = backgroundWorkBlockReason(&pane, beforeStop: true) {
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 if requireAll { break }
@@ -562,17 +577,15 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         await sleepHandler(interruptDelay)
 
         // A second interrupt confirms exit only while the same agy session is still foreground.
-        var protectedIDs = Set<String>()
-        for pane in eligible {
-            if let reason = backgroundWorkBlockReason([pane]) {
+        var targets: [Int] = []
+        for index in eligible.indices {
+            if let reason = backgroundWorkBlockReason(&eligible[index]) {
                 warnings.append(reason)
-                protectedIDs.insert(pane.paneID)
                 continue
             }
-            guard await stillOriginal(pane) else {
-                protectedIDs.insert(pane.paneID)
-                continue
-            }
+            let pane = eligible[index]
+            guard await stillOriginal(pane) else { continue }
+            targets.append(index)
             _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
         }
         await sleepHandler(exitDelay)
@@ -580,10 +593,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         // Never queue more keystrokes for a shell that may already be back at its prompt.
         var confirmedExitedIDs = await waitForExits(eligible, identities: identities, using: herdr, attempts: exitPollAttempts)
         if let shouldEscalate {
-            var targets = eligible.filter { identities[$0.paneID] != nil && !protectedIDs.contains($0.paneID) }
             for (signal, attempts) in [(SIGTERM, 15), (SIGKILL, 5)] {
-                var signaled: [AntigravityHerdrPane] = []
-                for pane in targets where !confirmedExitedIDs.contains(pane.paneID) {
+                var signaled: [Int] = []
+                for index in targets where !confirmedExitedIDs.contains(eligible[index].paneID) {
+                    let pane = eligible[index]
                     guard !Task.isCancelled, let pid = pane.pid, pid > 1, pid != getpid(),
                           let identity = identities[pane.paneID],
                           let current = await listAgyPanes(using: herdr) else { continue }
@@ -597,12 +610,12 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                           await readPaneSnapshot(paneID: pane.paneID, using: herdr, requireText: true)?.approvalPending == false,
                           await readPaneProcess(pane, using: herdr)?.pid == pid,
                           await shouldEscalate(), !Task.isCancelled else { continue }
-                    if let reason = backgroundWorkBlockReason([pane]) {
+                    if let reason = backgroundWorkBlockReason(&eligible[index]) {
                         warnings.append(reason)
                         continue
                     }
                     guard processIdentity(pid) == identity, sendSignal(pid, signal) else { continue }
-                    signaled.append(pane)
+                    signaled.append(index)
                 }
                 guard !signaled.isEmpty else { break }
                 targets = signaled
@@ -1081,7 +1094,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 || (item.pendingInput == true)
                 || (item.pendingApproval == true)
                 || (item.hasDraft == true)
-                || (item.streaming == true)
             let rawEmail = (item.accountEmail ?? item.email)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let email = (rawEmail?.isEmpty == false) ? rawEmail : nil
             let rawWorkspaceID = item.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1089,7 +1101,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             let rawTabLabel = item.terminalTitleStripped?.trimmingCharacters(in: .whitespacesAndNewlines)
             let tabLabel = (rawTabLabel?.isEmpty == false) ? rawTabLabel : nil
 
-            panes.append(AntigravityHerdrPane(
+            var pane = AntigravityHerdrPane(
                 paneID: rawPaneID,
                 conversationID: convID,
                 cwd: cwd,
@@ -1099,7 +1111,12 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 accountEmail: email,
                 workspaceID: workspaceID,
                 tabLabel: tabLabel
-            ))
+            )
+            // Streaming is ongoing work. Never promote blocked or unknown sessions to working.
+            if status?.lowercased() == "streaming" || (item.streaming == true && pane.isVerifiedIdle) {
+                pane.status = "working"
+            }
+            panes.append(pane)
         }
         return panes
     }

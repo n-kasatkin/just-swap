@@ -39,8 +39,8 @@ private final class HerdrListCounter: @unchecked Sendable {
 
 @Suite("Antigravity Herdr restarter")
 struct AntigravityHerdrRestarterTests {
-    @Test("An unfinished nested task in the WAL protects the parent until the task finishes")
-    func waitsForNestedBackgroundTask() throws {
+    @Test("A coordinated switch carries nested commands, including work started during shutdown")
+    func capturesNestedBackgroundCommands() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let parent = UUID().uuidString
@@ -62,10 +62,17 @@ struct AntigravityHerdrRestarterTests {
         let sql = "PRAGMA journal_mode=WAL; INSERT INTO steps(status, task_details) VALUES (1,NULL),(6,X'01'),(2,X'02')"
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
         let restarter = AntigravityHerdrRestarter(homeDirectory: home)
-        let panes = [AntigravityHerdrPane(paneID: "p1", conversationID: parent)]
-        #expect(restarter.backgroundWorkBlockReason(panes) != nil)
+        var pane = AntigravityHerdrPane(paneID: "p1", conversationID: parent)
+        #expect(restarter.backgroundWorkBlockReason(&pane) != nil)
+        let work = restarter.backgroundWork(in: pane)
+        #expect(work.blockReason == nil)
+        #expect(work.commands == ["\(nested)/task-3"])
+        pane.interruptedCommands = work.commands
+        #expect(restarter.backgroundWorkBlockReason(&pane, beforeStop: true) == nil)
         try #require(sqlite3_exec(db, "UPDATE steps SET status=3 WHERE status=2", nil, nil, nil) == SQLITE_OK)
-        #expect(restarter.backgroundWorkBlockReason(panes) == nil)
+        try #require(sqlite3_exec(db, "INSERT INTO steps(status, task_details) VALUES (2,X'03')", nil, nil, nil) == SQLITE_OK)
+        #expect(restarter.backgroundWorkBlockReason(&pane) == nil)
+        #expect(pane.interruptedCommands == ["\(nested)/task-3", "\(nested)/task-4"])
     }
 
     @Test("An unverifiable conversation leaves every session running even on emergency switches")
@@ -239,7 +246,7 @@ struct AntigravityHerdrRestarterTests {
         #expect(noAgyResult.warnings.isEmpty)
     }
 
-    @Test("Parses live herdr agent_status values: done is verified idle, working and blocked are blocked with exact status")
+    @Test("Streaming marks idle sessions as working while preserving blocked sessions and pending input")
     func parsesLiveAgentStatusValues() {
         let json = """
         {
@@ -256,7 +263,8 @@ struct AntigravityHerdrRestarterTests {
                 "pane_id": "w1:p2",
                 "agent": "agy",
                 "cwd": "/Users/x/work/working",
-                "agent_status": "working",
+                "agent_status": "idle",
+                "streaming": true,
                 "agent_session": { "value": "conv-working-2" }
               },
               {
@@ -264,6 +272,7 @@ struct AntigravityHerdrRestarterTests {
                 "agent": "agy",
                 "cwd": "/Users/x/work/blocked",
                 "agent_status": "blocked",
+                "streaming": true,
                 "agent_session": { "value": "conv-blocked-3" }
               },
               {
@@ -287,6 +296,7 @@ struct AntigravityHerdrRestarterTests {
                 "cwd": "/Users/x/work/pending",
                 "agent_status": "done",
                 "has_pending_input": true,
+                "streaming": true,
                 "agent_session": { "value": "conv-pending-6" }
               }
             ]
@@ -305,7 +315,7 @@ struct AntigravityHerdrRestarterTests {
         let workingPane = panes.first { $0.paneID == "w1:p2" }
         #expect(workingPane?.status == "working")
         #expect(workingPane?.isVerifiedIdle == false)
-        #expect(workingPane?.blockReason == "Herdr pane w1:p2 is not verified idle (working)")
+        #expect(workingPane?.hasPendingInput == false)
 
         let blockedPane = panes.first { $0.paneID == "w1:p3" }
         #expect(blockedPane?.status == "blocked")
@@ -326,7 +336,7 @@ struct AntigravityHerdrRestarterTests {
         #expect(pendingPane?.status == "done")
         #expect(pendingPane?.hasPendingInput == true)
         #expect(pendingPane?.isVerifiedIdle == false)
-        #expect(pendingPane?.blockReason == "Herdr pane w1:p6 has pending input, tool execution, or approval")
+        #expect(pendingPane?.blockReason != nil)
     }
 
     @Test("Preserves execution mode from pane snapshot, blocks on approval prompt, and skips relaunch if agy does not exit")
@@ -518,7 +528,7 @@ struct AntigravityHerdrRestarterTests {
         ])
 
         let log = HerdrListCounter()
-        let initialWorkingJSON = #"{"result":{"agents":[{"pane_id":"w1:p5","agent":"agy","cwd":"/tmp/work","workspace_id":"ws-42","terminal_title_stripped":"my-tab","agent_status":"working","agent_session":{"value":"conv-work-5"}}]}}"#
+        let initialWorkingJSON = #"{"result":{"agents":[{"pane_id":"w1:p5","agent":"agy","cwd":"/tmp/work","workspace_id":"ws-42","terminal_title_stripped":"my-tab","agent_status":"working","streaming":true,"agent_session":{"value":"conv-work-5"}}]}}"#
         let shiftedStatusJSON = #"{"result":{"agents":[{"pane_id":"w1:p5","agent":"agy","agent_status":"unknown","agent_session":{"value":"conv-work-5"}}]}}"#
         let emptyJSON = #"{"result":{"agents":[]}}"#
         let agyProcessInfoJSON = #"{"id":"cli:pane:process_info","result":{"process_info":{"foreground_process_group_id":1676,"foreground_processes":[{"argv":["/Users/x/.gemini/antigravity-cli/bin/agy","--conversation","conv-work-5","--model","gemini-3-pro","--effort","medium","--add-dir","/tmp/a","--add-dir","/tmp/b"],"argv0":"agy","cmdline":"agy --model gemini-3-pro","cwd":"/tmp/work","name":"agy","pid":1676}],"pane_id":"w1:p5","shell_pid":1550}},"type":"pane_process_info"}"#

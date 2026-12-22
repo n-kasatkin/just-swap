@@ -156,7 +156,9 @@ final class AntigravityAppModel {
             defer { model.isReconcilingTick = false }
 
             let recovering = await model.coordinator.hasDurableRecovery
-            if recovering || model.coordinatorState.pendingSwitch != nil {
+            let syncDue = await model.coordinator.sessionSyncDue
+            if recovering || model.coordinatorState.pendingSwitch != nil
+                || (syncDue && model.autoEnabled && model.autoswitchAvailable) {
                 if let outcome = await model.engine.reconcilePendingSwitch() {
                     if case .failed(let message) = outcome {
                         model.actionError = message

@@ -1095,7 +1095,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                 min: nil,
                 max: nil,
                 choices: nil,
-                help: "Resume each Herdr conversation after verifying the new account and send Continue only when work or subagents were active."
+                help: "Resume Herdr conversations, verify the account and continue interrupted work, including background tasks."
             ),
         ]
     }

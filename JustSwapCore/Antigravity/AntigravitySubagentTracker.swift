@@ -143,16 +143,21 @@ public struct AntigravitySubagentTracker: Sendable {
         }
     }
 
-    /// Older recovery journals may contain subagents interrupted by a quota switch.
-    public static func buildContinuationPrompt(inFlightSubagents: [AntigravityInFlightSubagent]) -> String {
-        if inFlightSubagents.isEmpty {
-            return "Continue"
+    public static func buildContinuationPrompt(
+        inFlightSubagents: [AntigravityInFlightSubagent], commands: [String] = []
+    ) -> String {
+        if inFlightSubagents.isEmpty && commands.isEmpty { return "Continue" }
+
+        var lines = ["Continue."]
+        if !commands.isEmpty {
+            lines.append("""
+            Before reviving subagents, check the status, logs and outputs of these background tasks from the account switch:
+            \(commands.joined(separator: ", "))
+            Monitor running tasks, keep completed results and resume only unfinished work. Never start duplicate commands or repeat side effects.
+            """)
         }
-
-        var lines: [String] = [
-            "Continue. The following subagents were in flight when the switch interrupted them."
-        ]
-
+        guard !inFlightSubagents.isEmpty else { return lines.joined(separator: "\n") }
+        lines.append("The following subagents were in flight when the switch interrupted them.")
         for subagent in inFlightSubagents {
             let roleLabel = subagent.role.flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent"
             var parts: [String] = [
@@ -167,7 +172,7 @@ public struct AntigravitySubagentTracker: Sendable {
         }
 
         lines.append(
-            "First attempt `send_message` to each `conversationId` to revive its persisted session. If any subagent cannot be revived, read its `transcriptPath` and check its workspace edits, then continue the task without repeating completed work."
+            "For unfinished work, use `send_message` to revive the persisted session by `conversationId`. If any subagent cannot be revived, read its `transcriptPath` and check its workspace edits, then continue the task without repeating completed work."
         )
         return lines.joined(separator: "\n")
     }

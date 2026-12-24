@@ -314,17 +314,16 @@ public actor AntigravityUsageStore {
 
         /// Whether a due reading can wait while nothing spends the limits and no window shows them:
         /// they have stopped moving, no window has reset since, and the last try is recent. An active
-        /// account that can't be read keeps its retries, as long as its last reading counts.
+        /// account that can't be read keeps its retries: every look until one succeeds counts against it.
         public func canRest(isActive: Bool, now: Date) -> Bool {
             guard let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < AntigravityPollPolicy.restInterval else {
                 return false
             }
-            if lastError != nil {
-                if isActive, let lastGoodFetchedAt,
-                   now.timeIntervalSince(lastGoodFetchedAt) <= AntigravityUsageStore.trustMaxAgeSeconds { return false }
-            } else {
+            if lastError == nil {
                 let settled = isActive ? AntigravityPollPolicy.activeIdleInterval : AntigravityPollPolicy.candidateIdleInterval
                 guard let pollIntervalSeconds, pollIntervalSeconds >= settled else { return false }
+            } else if isActive {
+                return false
             }
             let reset = lastGood?.buckets(for: .all).compactMap(\.resetAt).contains {
                 $0 > lastAttemptAt && now >= $0.addingTimeInterval(AntigravityPollPolicy.resetSlackSeconds)

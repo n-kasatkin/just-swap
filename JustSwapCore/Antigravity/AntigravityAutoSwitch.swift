@@ -170,6 +170,8 @@ public actor AntigravityAutoSwitchEngine {
     private var loopTask: Task<Void, Never>?
     private var sleepTask: Task<Void, Never>?
     private var sleepContinuation: CheckedContinuation<Void, Never>?
+    /// Woken during a look: the next one follows at once.
+    private var wakePending = false
     private var subscribers: [UUID: AsyncStream<AntigravityAutoEvent>.Continuation] = [:]
     private var onEventHandler: (@Sendable (AntigravityAutoEvent) async -> Void)?
 
@@ -240,6 +242,7 @@ public actor AntigravityAutoSwitchEngine {
     public func start() {
         guard loopTask == nil else { return }
         automaticEnabled = true
+        wakePending = false
         lastWatchdogEventDate = max(lastWatchdogEventDate, now())
         loopTask = Task { [weak self] in
             await self?.runLoop()
@@ -250,7 +253,7 @@ public actor AntigravityAutoSwitchEngine {
         automaticEnabled = false
         loopTask?.cancel()
         loopTask = nil
-        wake()
+        endSleep()
         if cancelPending {
             await coordinator.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
             _ = await coordinator.refreshSessionState()
@@ -405,8 +408,8 @@ public actor AntigravityAutoSwitchEngine {
             var isUnderAllLines: Bool { !binding.over }
         }
 
-        func candidates() -> [Candidate] {
-            roster.accounts.compactMap { acct in
+        func candidates(_ accounts: [AntigravityAccount]) -> [Candidate] {
+            accounts.compactMap { acct in
                 guard acct.number != active.number,
                       watchdogEvictedAtBySlot[acct.number] == nil,
                       acct.isEnabled,
@@ -481,15 +484,19 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        // A target is read again before the switch. When none can be, the last trusted reading decides:
-        // the active account can't go on.
-        var reread: [String: AntigravityUsage] = [:]
-        var chosen = choose(candidates())
+        // The active account can't go on: where no fresh reading can be had, the last trusted ones decide.
+        var reread: [String: Date] = [:]
+        func nextTarget() -> Candidate? {
+            choose(candidates(roster.accounts.filter { !isUnread($0, since: reread) }))
+                ?? choose(candidates(roster.accounts.map { trusted($0, pool: pool, now: checkNow) }))
+        }
+        // Each target is read again at most once.
+        var chosen = nextTarget()
         while let target = chosen, reread[target.account.email] == nil, isOutdated(target.account, now: now()) {
-            reread[target.account.email] = target.account.usage
+            reread[target.account.email] = target.account.lastGoodFetchedAt ?? .distantPast
             _ = try? await usageService.refreshSlot(target.account.number, force: true)
-            roster = (try? await listAccounts(keeping: reread, pool: pool)) ?? roster
-            chosen = choose(candidates().filter { !isUnread($0.account, since: reread) }) ?? choose(candidates())
+            roster = (try? await usageService.listAccounts()) ?? roster
+            chosen = nextTarget()
         }
 
         guard let target = chosen else {
@@ -562,7 +569,12 @@ public actor AntigravityAutoSwitchEngine {
         return outcome
     }
 
+    /// Asks for a look now.
     public func wake() {
+        if sleepContinuation == nil { wakePending = true } else { endSleep() }
+    }
+
+    private func endSleep() {
         sleepTask?.cancel()
         sleepTask = nil
         if let cont = sleepContinuation {
@@ -586,6 +598,10 @@ public actor AntigravityAutoSwitchEngine {
     }
 
     private func interruptibleSleep(seconds: TimeInterval) async {
+        if wakePending {
+            wakePending = false
+            return
+        }
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 sleepContinuation = cont
@@ -597,11 +613,11 @@ public actor AntigravityAutoSwitchEngine {
                     } catch {
                         return
                     }
-                    await self?.wake()
+                    await self?.endSleep()
                 }
             }
         } onCancel: {
-            Task { await self.wake() }
+            Task { await self.endSleep() }
         }
     }
 
@@ -621,41 +637,37 @@ public actor AntigravityAutoSwitchEngine {
         return await evaluateTick(skipRefresh: skipRefresh).events
     }
 
+    /// Whether the account's reading is too old to switch on and no pause after a failed one runs.
     private func isOutdated(_ account: AntigravityAccount, now: Date) -> Bool {
-        account.usageError == nil && account.usage.map { now.timeIntervalSince($0.fetchedAt) > Self.switchReadingAge } == true
+        now >= account.usageRetryAt ?? .distantPast
+            && account.usage.map { now.timeIntervalSince($0.fetchedAt) > Self.switchReadingAge } == true
     }
 
-    /// Whether reading the account again, noted in `reread` with its reading until then, brought nothing new.
-    private func isUnread(_ account: AntigravityAccount, since reread: [String: AntigravityUsage]) -> Bool {
-        guard let before = reread[account.email] else { return false }
-        return account.usage?.fetchedAt == before.fetchedAt
+    /// Whether reading the account again, noted in `reread` with the time of its last reading, brought nothing new.
+    private func isUnread(_ account: AntigravityAccount, since reread: [String: Date]) -> Bool {
+        reread[account.email].map { $0 == account.lastGoodFetchedAt } == true
     }
 
-    /// The accounts, where one whose reading failed again keeps the one in `reread`, unless the
-    /// failure says that a target can't be used.
-    private func listAccounts(
-        keeping reread: [String: AntigravityUsage], pool: AntigravityPoolTarget
-    ) async throws -> AntigravityRoster {
-        var roster = try await usageService.listAccounts()
-        for index in roster.accounts.indices {
-            var account = roster.accounts[index]
-            guard let before = reread[account.email], account.usageError != nil else { continue }
-            account.usage = nil
-            let keeps = switch account.health(for: pool) {
-            case .fetchError, .keychainUnavailable: true
-            default: account.active
-            }
-            guard keeps else { continue }
-            roster.accounts[index].usage = before
-            roster.accounts[index].usageError = nil
+    /// The account with its last good reading where its newest try failed, while that reading counts
+    /// and the failure says nothing against the account itself.
+    private func trusted(_ account: AntigravityAccount, pool: AntigravityPoolTarget, now: Date) -> AntigravityAccount {
+        guard account.usageError != nil, let readAt = account.lastGoodFetchedAt,
+              now.timeIntervalSince(readAt) <= AntigravityUsageStore.trustMaxAgeSeconds else { return account }
+        var account = account
+        account.usage = nil
+        switch account.health(for: pool, now: now) {
+        case .fetchError, .keychainUnavailable:
+            account.usage = account.lastGoodUsage
+            account.usageError = nil
+        default: break
         }
-        return roster
+        return account
     }
 
-    /// `reread`: the accounts of a chosen switch that this tick has read again, each once, with their
-    /// readings until then.
+    /// `reread`: the accounts of a chosen switch that this tick has read again, each once, with the
+    /// times of their readings until then.
     private func evaluateTick(
-        skipRefresh: Bool, reread: [String: AntigravityUsage] = [:]
+        skipRefresh: Bool, reread: [String: Date] = [:]
     ) async -> (events: [AntigravityAutoEvent], outcome: AntigravitySwitchOutcome?) {
         guard await canEvaluateAutomaticSwitch() else { return ([], nil) }
         var emitted: [AntigravityAutoEvent] = []
@@ -691,9 +703,10 @@ public actor AntigravityAutoSwitchEngine {
         let initialPIDs = Set(cli.runningAgyPIDs())
         var roster: AntigravityRoster
         do {
-            roster = try await listAccounts(keeping: reread, pool: settings.pool)
+            roster = try await usageService.listAccounts()
             if !skipRefresh && reread.isEmpty {
-                let atRest = await !limitsShown() && !cli.isSpending()
+                let lastTry = roster.activeAccount?.usageLastAttemptAt ?? .distantPast
+                let atRest = await !limitsShown() && !cli.isSpending(since: lastTry)
                 if await usageService.refreshDue(roster.accounts, atRest: atRest) {
                     let sourceEmail = roster.activeAccount?.email
                     roster = try await usageService.listAccounts()
@@ -705,10 +718,13 @@ public actor AntigravityAutoSwitchEngine {
             return (emitted, .failed(error.localizedDescription))
         }
 
-        guard let active = roster.activeAccount else {
+        guard var listed = roster.activeAccount else {
             emitted.append(await publish(.noSwitch(timestamp: now(), reason: "no-active-account", detail: "No active Antigravity slot configured")))
             return (emitted, nil)
         }
+        // A failed second reading leaves this tick the one it started from.
+        if isUnread(listed, since: reread) { listed.usage = listed.lastGoodUsage }
+        let active = listed
 
         let tickNow = now()
         let pool = settings.pool
@@ -805,8 +821,8 @@ public actor AntigravityAutoSwitchEngine {
                 && item.account.health(for: pool).verificationURL == nil
         }
         let peers = evaluatedAll.filter(eligible)
-        let readable = peers.filter { $0.binding != nil && $0.account.usageError == nil }
-        var candidates = readable.filter { !isUnread($0.account, since: reread) }
+        @Sendable func readable(_ item: EvaluatedSlot) -> Bool { item.binding != nil && item.account.usageError == nil }
+        let candidates = peers.filter { readable($0) && !isUnread($0.account, since: reread) }
 
         // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
         if let leftSlot = state.lastLeftSlot,
@@ -1071,11 +1087,13 @@ public actor AntigravityAutoSwitchEngine {
         }
 
         var (chosen, noSwitchReason) = choose(candidates)
-        if isEmergency, chosen == nil {
-            // The active account can't go on, so the last trusted readings decide.
-            candidates = readable
-            (chosen, noSwitchReason) = choose(readable)
-        } else if !isEmergency, isUnread(active, since: reread) || chosen == nil && candidates.count < readable.count {
+        let unread = chosen == nil
+            ? peers.contains { isUnread($0.account, since: reread) }
+            : !isEmergency && (active.usageError != nil || isUnread(active, since: reread))
+        if chosen == nil, activeExhausted || activeQuarantined {
+            // The active account can't go on: where no fresh reading can be had, the last trusted ones decide.
+            chosen = choose(peers.map { evaluate(trusted($0.account, pool: pool, now: tickNow)) }.filter(readable)).0
+        } else if unread {
             emitted.append(await publish(.noSwitch(
                 timestamp: tickNow,
                 reason: "reading-failed",
@@ -1111,7 +1129,7 @@ public actor AntigravityAutoSwitchEngine {
             if !outdated.isEmpty {
                 var reread = reread
                 for account in outdated {
-                    reread[account.email] = account.usage
+                    reread[account.email] = account.lastGoodFetchedAt ?? .distantPast
                     _ = try? await usageService.refreshSlot(account.number, force: true)
                 }
                 let confirmed = await evaluateTick(skipRefresh: false, reread: reread)

@@ -917,6 +917,7 @@ public actor AntigravityVault {
             }
 
             // Drift detected!
+            seen?.live = nil
             var stashedID: String?
             var reasserted = false
 

@@ -36,6 +36,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     var probeUsage: AntigravityUsage?
     var probeError: Error?
     var isolatedError: Error?
+    var isolatedUsage: AntigravityUsage?
     var restartDuringProbe: Int32?
     private var isolatedCalls = 0
     private var liveCalls = 0
@@ -63,6 +64,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
     func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
         lock.withLock { isolatedCalls += 1 }
         if let isolatedError { throw isolatedError }
+        if let isolatedUsage { return (isolatedUsage, nil) }
         let usage = try await usageJSON()
         return (usage, nil)
     }
@@ -809,11 +811,72 @@ struct AntigravityAutoSwitchTests {
         await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
         h.clock.advance(by: 200)
         await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 95, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
-        // Stops the reading before anything is recorded.
-        h.cli.probeError = CancellationError()
-        for tick in 1...2 {
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        // The third look comes when the two minutes after a failed reading are over.
+        for tries in [1, 1, 2] {
             await h.engine.runTickOnce()
-            #expect(h.cli.liveProbeCount() == tick)
+            #expect(h.cli.liveProbeCount() == tries)
+            h.clock.advance(by: 60)
+        }
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func oneFailedReadingAtRestIsNoFailover() async throws {
+        let (h, engine) = try await restingHarness()
+        defer { h.cleanup() }
+        // The kept readings are too old to count, as after a sleep.
+        h.clock.advance(by: 3600)
+        h.cli.isolatedUsage = h.cli.probeUsage
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        await engine.runTickOnce()
+        h.cli.probeError = nil
+        for _ in 0..<2 {
+            h.clock.advance(by: 60)
+            await engine.runTickOnce()
+        }
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func anActiveAccountThatCannotBeReadIsNotLeftOnItsOldReading() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 95, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        for _ in 0..<2 {
+            await h.engine.runTickOnce()
+            h.clock.advance(by: 60)
+        }
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func aTargetThatFailedEarlierStillTakesOverFromASpentAccount() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        for used in [95.0, 100.0] {
+            #expect(try await h.vault.loadState().activeAccountNumber == 1)
+            h.clock.advance(by: 60)
+            await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: used, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+            await h.engine.runTickOnce()
+        }
+        #expect(h.cli.liveProbeCount() == 1)
+        #expect(try await h.vault.loadState().activeAccountNumber == 2)
+    }
+
+    @Test func anOutageMovesNoSession() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        for email in ["a@ex.com", "b@ex.com"] {
+            await h.seedUsage(email: email, usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+            if email == "a@ex.com" { h.clock.advance(by: 310) }
+        }
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        for _ in 0..<4 {
+            await h.engine.runTickOnce()
             h.clock.advance(by: 60)
         }
         #expect(try await h.vault.loadState().activeAccountNumber == 1)

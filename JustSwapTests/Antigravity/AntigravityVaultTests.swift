@@ -726,9 +726,6 @@ struct AntigravityVaultTests {
         let asked = await keychain.asked
         _ = try await service.listAccounts()
         #expect(await keychain.asked == asked)
-        // A switch asks again all the same.
-        _ = await service.vault.hasBackup(slot: 2, email: "two@example.com", fresh: true)
-        #expect(await keychain.asked == asked + 1)
     }
 
     @Test func aSignInFromOutsideIsSeen() async throws {
@@ -740,6 +737,22 @@ struct AntigravityVaultTests {
         try await keychain.write(service: service.vault.liveKeychainService, account: service.vault.liveKeychainAccount,
                                  value: makeCredential(email: "two@example.com", refresh: "ref-2").encodedForKeychain())
         #expect(try await service.listAccounts().driftedLiveEmail == "two@example.com")
+    }
+
+    @Test func aSwitchKeepsASignInTheStampDoesNotShow() async throws {
+        let dir = try makeTempDir("agy-vault-unseen")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = CountingKeychain(file: dir.appendingPathComponent("keychain"))
+        let service = try await twoAccounts(in: dir, keychain)
+        let vault = service.vault
+        #expect(try await service.listAccounts().driftedLiveEmail == nil)
+        await keychain.signIn(service: vault.liveKeychainService, account: vault.liveKeychainAccount,
+                              value: makeCredential(email: "three@example.com", refresh: "ref-3").encodedForKeychain())
+        #expect(try await vault.checkAndGuardKeychainDrift(fresh: true).drifted)
+        #expect(try await service.listAccounts().driftedLiveEmail == "three@example.com")
+        _ = try await vault.switchTo(slot: 2)
+        #expect(try await vault.unclaimedEntries().map(\.email) == ["three@example.com"])
+        #expect(try await vault.liveCredentialPayload()?.canonicalEmail == "two@example.com")
     }
 
     /// Two saved accounts, the first one active.
@@ -783,6 +796,11 @@ private actor CountingKeychain: AntigravityKeychainStore {
     func delete(service: String, account: String) async throws {
         try await items.delete(service: service, account: account)
         try Data().write(to: file, options: .atomic)
+    }
+
+    /// A sign-in that leaves the file as it is.
+    func signIn(service: String, account: String, value: String) async {
+        try? await items.write(service: service, account: account, value: value)
     }
 }
 

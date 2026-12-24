@@ -64,8 +64,6 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
     private static let duplicateRetryDelaysMs: [UInt64] = [50, 100, 200, 400]
 
     public let timeout: TimeInterval
-    /// `security` keeps the items in this file and rewrites it for every change.
-    private let file: String
     private let environment: [String: String]
     private let securityRunner: @Sendable ([String], String?) async throws -> ProcessResult
 
@@ -74,7 +72,6 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
         environment: [String: String] = CoreEnvironment.make()
     ) {
         self.timeout = timeout
-        self.file = Self.loginKeychain
         self.environment = environment
         self.securityRunner = { args, stdin in
             try await ProcessRunner.run(
@@ -89,20 +86,31 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
 
     init(
         timeout: TimeInterval = 5.0,
-        file: String = loginKeychain,
         environment: [String: String] = CoreEnvironment.make(),
         securityRunner: @escaping @Sendable ([String], String?) async throws -> ProcessResult
     ) {
         self.timeout = timeout
-        self.file = file
         self.environment = environment
         self.securityRunner = securityRunner
     }
 
-    static let loginKeychain = FileManager.default.homeDirectoryForCurrentUser
+    /// `security` keeps the items in this file and rewrites it for every change, unless the user
+    /// made another keychain the default one.
+    private static let loginKeychain = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Keychains/login.keychain-db").path
 
-    public var stamp: FileStamp? { FileStamp(file) }
+    public var stamp: FileStamp? {
+        Self.defaultKeychain() == Self.loginKeychain ? FileStamp(Self.loginKeychain) : nil
+    }
+
+    private static func defaultKeychain() -> String? {
+        var keychain: SecKeychain?
+        var length = UInt32(PATH_MAX)
+        var path = [CChar](repeating: 0, count: Int(length))
+        guard SecKeychainCopyDefault(&keychain) == errSecSuccess, let keychain,
+              SecKeychainGetPath(keychain, &length, &path) == errSecSuccess else { return nil }
+        return String(decoding: path.prefix(Int(length)).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
 
     public func read(service: String, account: String) async throws -> String? {
         let result = try await runSecurity(

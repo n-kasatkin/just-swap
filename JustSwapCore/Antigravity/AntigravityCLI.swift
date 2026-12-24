@@ -39,13 +39,14 @@ public protocol AntigravityCLIProtocol: Sendable {
     func loginInteractive() async throws
     func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession
     func runningAgyPIDs() -> [Int32]
-    /// Whether anything may spend the limits now: a session, or a prompt run without one (`agy -p`).
-    func isSpending() -> Bool
+    /// Whether anything may have spent the limits since `date`: a session or a prompt run without
+    /// one (`agy -p`) that runs now, or a run that has ended.
+    func isSpending(since date: Date) -> Bool
     func version() async -> String?
 }
 
 public extension AntigravityCLIProtocol {
-    func isSpending() -> Bool { !runningAgyPIDs().isEmpty }
+    func isSpending(since date: Date) -> Bool { !runningAgyPIDs().isEmpty }
 
     func version() async -> String? { nil }
 
@@ -494,8 +495,10 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         AntigravityProcessScanner.runningAgyPIDs(excludingPIDs: activePIDsLock.withLock { activeHelperPIDs })
     }
 
-    public func isSpending() -> Bool {
-        !AntigravityProcessScanner.runningAgyPIDs(
+    public func isSpending(since date: Date) -> Bool {
+        // A run that starts a log file changes the time of agy's log folder.
+        let logs = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/log").path
+        return FileStamp(logs).map { $0.modified > date } == true || !AntigravityProcessScanner.runningAgyPIDs(
             excludingPIDs: activePIDsLock.withLock { activeHelperPIDs }, promptRuns: true
         ).isEmpty
     }

@@ -763,10 +763,25 @@ struct AntigravityAutoSwitchTests {
         let (h, engine) = try await restingHarness()
         defer { h.cleanup() }
         for _ in 0..<54 {
+            let read = h.cli.liveProbeCount()
+            h.clock.advance(by: 60)
+            await engine.runTickOnce()
+            #expect(h.cli.liveProbeCount() - read <= 1, "Accounts at rest are read one at a time")
+        }
+        #expect(h.cli.liveProbeCount() == 4)
+    }
+
+    /// The target's reading waits for its turn at rest; a switch doesn't.
+    @Test func atRestASpentTargetIsFoundBeforeTheSwitch() async throws {
+        let (h, engine) = try await restingHarness()
+        defer { h.cleanup() }
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: h.clock.now())
+        for _ in 0..<5 where h.cli.liveProbeCount() == 0 {
             h.clock.advance(by: 60)
             await engine.runTickOnce()
         }
-        #expect(h.cli.liveProbeCount() == 4)
+        #expect(h.cli.liveProbeCount() == 2)
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
     }
 
     @Test func aSessionEndsTheRest() async throws {

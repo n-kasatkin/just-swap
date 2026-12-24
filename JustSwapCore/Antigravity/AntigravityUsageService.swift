@@ -113,7 +113,7 @@ public enum AntigravityPollPolicy {
     public static let escalationMarginPct: Double = 15.0
     public static let movementDeltaPct: Double = 1.0
     public static let resetSlackSeconds: TimeInterval = 60.0
-    /// The pace at rest; readings stay younger than `AntigravityUsageStore.trustMaxAgeSeconds`.
+    /// The pace of each account at rest; readings stay younger than `AntigravityUsageStore.trustMaxAgeSeconds`.
     public static let restInterval: TimeInterval = 1800.0
 
     public static let post429MinInterval: TimeInterval = 360.0
@@ -313,10 +313,10 @@ public actor AntigravityUsageStore {
         }
 
         /// Whether a due reading can wait while nothing spends the limits and no window shows them:
-        /// they have stopped moving, no window has reset since, and the last try is recent. An active
+        /// they have stopped moving, no window has reset since, and a reading that old still counts. An active
         /// account that can't be read keeps its retries: every look until one succeeds counts against it.
         public func canRest(isActive: Bool, now: Date) -> Bool {
-            guard let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < AntigravityPollPolicy.restInterval else {
+            guard let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < AntigravityUsageStore.trustMaxAgeSeconds else {
                 return false
             }
             if lastError == nil {
@@ -757,17 +757,30 @@ public actor AntigravityUsageService {
     }
 
     /// Reads the limits that need it, the active account's first. `atRest`: nothing spends them and
-    /// no window shows them. Returns whether it read any.
+    /// no window shows them; accounts that can rest are then read one per look, the longest unread
+    /// first, evenly over the half hour. Returns whether it read any.
     func refreshDue(_ accounts: [AntigravityAccount], atRest: Bool) async -> Bool {
+        let watched = accounts.filter(\.active) + accounts.filter { !$0.active && $0.isEnabled && $0.quarantine == nil }
         var read = false
-        for account in accounts.filter(\.active) + accounts.filter({ !$0.active && $0.isEnabled && $0.quarantine == nil }) {
+        var lastTry = Date.distantPast
+        var resting: [(slot: Int, lastTry: Date)] = []
+        for account in watched {
             let entry = await store.entry(for: account.email)
-            guard entry.needsReading(now: now()),
-                  !(atRest && entry.canRest(isActive: account.active, now: now())) else { continue }
-            _ = try? await refreshSlot(account.number)
-            read = true
+            if let attempt = entry.lastAttemptAt { lastTry = max(lastTry, attempt) }
+            guard entry.needsReading(now: now()) else { continue }
+            if atRest, entry.canRest(isActive: account.active, now: now()), let attempt = entry.lastAttemptAt {
+                resting.append((account.number, attempt))
+            } else {
+                _ = try? await refreshSlot(account.number)
+                read = true
+            }
         }
-        return read
+        let interval = AntigravityPollPolicy.restInterval
+        guard !read, let next = resting.min(by: { $0.lastTry < $1.lastTry }),
+              now().timeIntervalSince(next.lastTry) >= interval
+                || now().timeIntervalSince(lastTry) >= interval / Double(watched.count) else { return read }
+        _ = try? await refreshSlot(next.slot)
+        return true
     }
 
     /// Refreshes all eligible slots and returns the updated roster (never aborts on single-slot errors).

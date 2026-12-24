@@ -16,8 +16,8 @@ public struct AntigravityQuotaExhaustionSignal: Sendable, Equatable {
 
 /// Scans recent Antigravity (`agy`) CLI log tails (`~/.gemini/antigravity-cli/log/cli-*.log`)
 /// to detect HTTP 429 / `RESOURCE_EXHAUSTED` quota errors before `agy`'s long silent backoff.
-/// Each look reads only what was written since the last one. It asks for the files' times:
-/// file-system events report a write only once `agy` closes its log.
+/// Each look reads only what was written since the last one. It asks for the times of the logs a
+/// running `agy` may still write: file-system events report a write only once `agy` closes its log.
 public final class AntigravityLogWatchdog: Sendable {
     public let homeDirectory: URL
     public let tailBytes: Int
@@ -31,18 +31,25 @@ public final class AntigravityLogWatchdog: Sendable {
 
     private struct Seen {
         var folder: FileStamp?
+        /// The logs a look asks for: all of a new listing, then those last written after `agyStart`.
         var paths: [String] = []
+        /// When the first `agy` running at the listing started; the runs before it have ended.
+        var agyStart = Date.distantPast
         var files: [String: LogFile] = [:]
     }
 
     private let seen = Mutex(Seen())
+    private let earliestStart: @Sendable () -> Date?
 
+    /// `earliestStart`: when the first of the running `agy` processes started, nil when unknown.
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        tailBytes: Int = 131_072
+        tailBytes: Int = 131_072,
+        earliestStart: @escaping @Sendable () -> Date? = { nil }
     ) {
         self.homeDirectory = homeDirectory
         self.tailBytes = max(1, tailBytes)
+        self.earliestStart = earliestStart
     }
 
     /// Inspects `cli-*.log` files modified at or after `since` and returns the last hard quota
@@ -58,21 +65,26 @@ public final class AntigravityLogWatchdog: Sendable {
             if stamp != seen.folder, let names = try? FileManager.default.contentsOfDirectory(atPath: folder) {
                 seen.folder = stamp
                 seen.paths = names.filter { $0.hasPrefix("cli-") && $0.hasSuffix(".log") }.map { "\(folder)/\($0)" }
+                seen.agyStart = earliestStart() ?? .distantPast
                 let paths = Set(seen.paths)
                 seen.files = seen.files.filter { paths.contains($0.key) }
             }
 
-            var newest: (modified: Date, signal: AntigravityQuotaExhaustionSignal)?
+            var open: [String] = []
             for path in seen.paths {
-                guard let stamp = FileStamp(path), stamp.modified >= since else { continue }
-                if seen.files[path]?.stamp != stamp {
+                guard let stamp = FileStamp(path) else { continue }
+                if stamp.modified >= seen.agyStart { open.append(path) }
+                if stamp.modified >= since, seen.files[path]?.stamp != stamp {
                     seen.files[path] = read(path, stamp, after: seen.files[path], now: now)
                 }
-                guard let signal = seen.files[path]?.signal, signal.detectedAt >= since,
-                      newest.map({ ($0.modified, $0.signal.logFile) < (stamp.modified, path) }) ?? true else { continue }
-                newest = (stamp.modified, signal)
             }
-            return newest?.signal
+            seen.paths = open
+
+            return seen.files.values
+                .compactMap { file in file.signal.map { (modified: file.stamp.modified, signal: $0) } }
+                .filter { $0.modified >= since && $0.signal.detectedAt >= since }
+                .max { ($0.modified, $0.signal.logFile) < ($1.modified, $1.signal.logFile) }?
+                .signal
         }
     }
 

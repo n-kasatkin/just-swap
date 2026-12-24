@@ -181,7 +181,7 @@ public actor AntigravityAutoSwitchEngine {
         cli: any AntigravityCLIProtocol = AntigravityCLI(),
         herdrRestarter: any AntigravityHerdrRestarting = AntigravityHerdrRestarter(),
         coordinator: AntigravitySwitchCoordinator? = nil,
-        logWatchdog: AntigravityLogWatchdog = AntigravityLogWatchdog(),
+        logWatchdog: AntigravityLogWatchdog = AntigravityLogWatchdog(earliestStart: AntigravityProcessScanner.earliestStart),
         detectExhaustion: (@Sendable (_ since: Date, _ now: Date) -> AntigravityQuotaExhaustionSignal?)? = nil,
         limitsShown: @escaping @Sendable () async -> Bool = { true },
         now: @escaping @Sendable () -> Date = { Date() },
@@ -306,6 +306,9 @@ public actor AntigravityAutoSwitchEngine {
         let checkNow = overrideNow ?? now()
         guard await canEvaluateAutomaticSwitch() else { return nil }
 
+        // Without a session there is nothing to switch, and no reason to look at the logs.
+        let initialPIDs = Set(cli.runningAgyPIDs())
+        guard !initialPIDs.isEmpty else { return nil }
         guard let signal = detectExhaustion(lastWatchdogEventDate, checkNow),
               signal.detectedAt >= lastWatchdogEventDate else {
             return nil
@@ -314,8 +317,6 @@ public actor AntigravityAutoSwitchEngine {
         if let retryAt = lastWatchdogRetryAt, checkNow < retryAt {
             return nil
         }
-        let initialPIDs = Set(cli.runningAgyPIDs())
-        guard !initialPIDs.isEmpty else { return nil }
         // Keep unconfirmed/backoff counters intact so repeated 429 lines cannot defeat
         // the cap or hammer active usage refresh.
 

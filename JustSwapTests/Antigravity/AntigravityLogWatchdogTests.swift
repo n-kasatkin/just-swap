@@ -199,6 +199,28 @@ struct AntigravityLogWatchdogTests {
         #expect(watchdog.detectRecentExhaustion(since: since, now: now) == signal)
     }
 
+    @Test("A session's old log is still looked at, and the last error of an ended run still counts")
+    func looksAtTheLogsOfRunningSessions() throws {
+        let folder = try LogFolder()
+        defer { try? FileManager.default.removeItem(at: folder.home) }
+        let (now, since) = (folder.now, folder.now.addingTimeInterval(-30))
+        let watchdog = AntigravityLogWatchdog(homeDirectory: folder.home,
+                                              earliestStart: { now.addingTimeInterval(-7200) })
+        let started = "I1216 12:42:00.000000 1 a.go:1] started\n"
+        let exhausted = "E1216 13:42:08.000000 1 a.go:2] RESOURCE_EXHAUSTED: quota exceeded\n"
+
+        try folder.write(started, modified: now.addingTimeInterval(-3600))
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) == nil)
+        try folder.write(started + exhausted, modified: now)
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) != nil)
+
+        // Every running agy started after the last line of this log.
+        let later = AntigravityLogWatchdog(homeDirectory: folder.home, earliestStart: { now.addingTimeInterval(1) })
+        for _ in 0..<2 {
+            #expect(later.detectRecentExhaustion(since: since, now: now) != nil)
+        }
+    }
+
     @Test("A truncated or replaced log is read from its start")
     func readsReplacedLogFromStart() throws {
         let folder = try LogFolder()

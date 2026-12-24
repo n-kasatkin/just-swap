@@ -242,6 +242,32 @@ struct AntigravityParsingTests {
         #expect(AntigravityProcessScanner.runningAgyPIDs().contains(process.processIdentifier))
     }
 
+    @Test func processScannerFindsAShellThatBecameAgy() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let agy = folder.appendingPathComponent("agy")
+        try FileManager.default.createSymbolicLink(atPath: agy.path, withDestinationPath: "/bin/sleep")
+        let process = Process()
+        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "read line; exec \"$0\" 60", agy.path]
+        process.standardInput = input
+        try process.run()
+        defer {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        #expect(!AntigravityProcessScanner.runningAgyPIDs().contains(process.processIdentifier))
+        try input.fileHandleForWriting.write(contentsOf: Data("\n".utf8))
+        var found = false
+        for _ in 0..<100 where !found {
+            try await Task.sleep(for: .milliseconds(50))
+            found = AntigravityProcessScanner.runningAgyPIDs().contains(process.processIdentifier)
+        }
+        #expect(found)
+    }
+
     @Test func httpStatusMatcherAnchors429And401() {
         #expect(AntigravityUsageService.matchesHTTPStatus(429, in: "http 429 too many requests"))
         #expect(AntigravityUsageService.matchesHTTPStatus(429, in: #"{"code":429}"#))

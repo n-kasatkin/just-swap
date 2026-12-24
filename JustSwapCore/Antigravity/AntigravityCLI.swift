@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 // MARK: - No-Browser Login Session
 
@@ -64,25 +65,52 @@ public enum AntigravityProcessScanner {
     /// caller-excluded PIDs.
     /// `promptRuns` adds the runs of a single prompt (`agy -p`).
     public static func runningAgyPIDs(excludingPIDs: Set<Int32> = [], promptRuns: Bool = false) -> [Int32] {
-        parsePSOutput(agyProcesses(), excludingPIDs: excludingPIDs, promptRuns: promptRuns)
+        parsePSOutput(agyProcesses().map { $0.line }.joined(separator: "\n"), excludingPIDs: excludingPIDs, promptRuns: promptRuns)
     }
+
+    /// When the first of the user's running `agy` processes started, helper probes included.
+    public static func earliestStart() -> Date? {
+        agyProcesses().map { $0.started }.min()
+    }
+
+    /// A process and the program it runs: starting another program changes the name.
+    private struct Program: Hashable {
+        var pid: Int32
+        var started: Date
+        var name: [UInt8]
+    }
+
+    /// The programs a scan found not to be `agy`: the next one asks the kernel only for the arguments of the rest.
+    private static let otherPrograms = Mutex(Set<Program>())
 
     /// The user's processes named `agy`, a line each as `ps -o pid=,comm=,args=` prints them.
     /// Read from the kernel: a run of `ps` takes 50 ms of processor time.
-    private static func agyProcesses() -> String {
+    private static func agyProcesses() -> [(line: String, started: Date)] {
         let stride = MemoryLayout<kinfo_proc>.stride
         var query = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
         var size = 0
-        guard sysctl(&query, 4, nil, &size, nil, 0) == 0 else { return "" }
+        guard sysctl(&query, 4, nil, &size, nil, 0) == 0 else { return [] }
         // Room for processes started between the two calls.
         var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
         size = processes.count * stride
-        guard sysctl(&query, 4, &processes, &size, nil, 0) == 0 else { return "" }
+        guard sysctl(&query, 4, &processes, &size, nil, 0) == 0 else { return [] }
 
-        var lines: [String] = []
-        var buffer = [UInt8](repeating: 0, count: Int(ARG_MAX))
-        for pid in processes.prefix(size / stride).map(\.kp_proc.p_pid) {
+        let known = otherPrograms.withLock { $0 }
+        var others = Set<Program>()
+        var found: [(line: String, started: Date)] = []
+        var buffer: [UInt8] = []
+        for process in processes.prefix(size / stride).map(\.kp_proc) {
+            let pid = process.p_pid
+            let start = process.p_un.__p_starttime
+            let started = Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+            let program = Program(pid: pid, started: started,
+                                  name: withUnsafeBytes(of: process.p_comm) { Array($0.prefix { $0 != 0 }) })
+            guard !known.contains(program) else {
+                others.insert(program)
+                continue
+            }
             // The argument count, the program's path, zeros, then the arguments, each ended by a zero.
+            if buffer.isEmpty { buffer = [UInt8](repeating: 0, count: Int(ARG_MAX)) }
             var query = [CTL_KERN, KERN_PROCARGS2, pid]
             var length = buffer.count
             guard sysctl(&query, 3, &buffer, &length, nil, 0) == 0, length > 4 else { continue }
@@ -97,11 +125,16 @@ public enum AntigravityProcessScanner {
             rest = rest.drop { $0 == 0 }
             guard count > 0 else { continue }
             let name = next()
-            guard [path, name].contains(where: { $0 == "agy" || $0.hasSuffix("/agy") }) else { continue }
+            guard [path, name].contains(where: { $0 == "agy" || $0.hasSuffix("/agy") }) else {
+                others.insert(program)
+                continue
+            }
             let arguments = [name] + (1..<count).map { _ in next() }
-            lines.append("\(pid) \(path) \(arguments.joined(separator: " "))".replacing("\n", with: " "))
+            let line = "\(pid) \(path) \(arguments.joined(separator: " "))".replacing("\n", with: " ")
+            found.append((line, started))
         }
-        return lines.joined(separator: "\n")
+        otherPrograms.withLock { $0 = others }
+        return found
     }
 
     public static func parsePSOutput(_ output: String, excludingPIDs: Set<Int32> = [], promptRuns: Bool = false) -> [Int32] {

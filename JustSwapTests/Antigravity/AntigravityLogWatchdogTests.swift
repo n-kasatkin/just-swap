@@ -158,4 +158,61 @@ struct AntigravityLogWatchdogTests {
         ))
         #expect(signal.reason.contains("RESOURCE_EXHAUSTED"))
     }
+
+    /// A log folder whose look time is 2026-12-16 13:42:10; `write` keeps the file unless `atomically`.
+    private struct LogFolder {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("justswap-log-\(UUID().uuidString)")
+        let log: URL
+        let now: Date
+
+        init() throws {
+            log = home.appendingPathComponent(".gemini/antigravity-cli/log/cli-20261216-134200.log")
+            try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+            now = try #require(Calendar.current.date(from: DateComponents(
+                year: 2026, month: 12, day: 16, hour: 13, minute: 42, second: 10
+            )))
+        }
+
+        func write(_ text: String, atomically: Bool = false, modified: Date) throws {
+            try Data(text.utf8).write(to: log, options: atomically ? .atomic : [])
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: log.path)
+        }
+    }
+
+    @Test("An appended exhaustion line is found once, and an unchanged log is not read again")
+    func readsOnlyWhatWasAppended() throws {
+        let folder = try LogFolder()
+        defer { try? FileManager.default.removeItem(at: folder.home) }
+        let (now, since) = (folder.now, folder.now.addingTimeInterval(-30))
+        let watchdog = AntigravityLogWatchdog(homeDirectory: folder.home)
+        let started = "I1216 13:42:00.000000 1 a.go:1] started\n"
+        let exhausted = "E1216 13:42:08.000000 1 a.go:2] RESOURCE_EXHAUSTED: quota exceeded\n"
+
+        try folder.write(started, modified: now.addingTimeInterval(-10))
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) == nil)
+        try folder.write(started + exhausted, modified: now)
+        let signal = try #require(watchdog.detectRecentExhaustion(since: since, now: now))
+        #expect(watchdog.detectRecentExhaustion(since: signal.detectedAt.addingTimeInterval(0.001), now: now) == nil)
+
+        // Other text of the same size and time: a second read would lose the signal.
+        try folder.write(String(repeating: "x", count: started.count + exhausted.count), modified: now)
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) == signal)
+    }
+
+    @Test("A truncated or replaced log is read from its start")
+    func readsReplacedLogFromStart() throws {
+        let folder = try LogFolder()
+        defer { try? FileManager.default.removeItem(at: folder.home) }
+        let (now, since) = (folder.now, folder.now.addingTimeInterval(-30))
+        let watchdog = AntigravityLogWatchdog(homeDirectory: folder.home)
+        let line = "I1216 13:42:06.000000 1 a.go:1] waiting for the model's answer\n"
+        func exhausted(_ second: Int) -> String { "E1216 13:42:0\(second).000000 1 a.go:2] RESOURCE_EXHAUSTED: quota exceeded\n" }
+
+        try folder.write(String(repeating: line, count: 3), modified: now.addingTimeInterval(-3))
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now) == nil)
+        try folder.write(exhausted(5) + line, modified: now.addingTimeInterval(-2))
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now)?.detectedAt == now.addingTimeInterval(-5))
+        try folder.write(exhausted(7) + String(repeating: line, count: 3), atomically: true, modified: now)
+        #expect(watchdog.detectRecentExhaustion(since: since, now: now)?.detectedAt == now.addingTimeInterval(-3))
+    }
 }

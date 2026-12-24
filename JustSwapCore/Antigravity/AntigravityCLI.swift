@@ -54,25 +54,48 @@ public extension AntigravityCLIProtocol {
 // MARK: - Process Scanner
 
 public enum AntigravityProcessScanner {
-    /// Inspects active macOS processes via `/bin/ps` and returns PIDs of running
-    /// interactive `agy` sessions, excluding short-lived helper probes (`agy usage`,
-    /// `agy login --status`, `agy --version`, `agy --help`) and any caller-excluded PIDs.
+    /// Returns PIDs of the user's running interactive `agy` sessions, excluding short-lived helper
+    /// probes (`agy usage`, `agy login --status`, `agy --version`, `agy --help`) and any
+    /// caller-excluded PIDs.
     public static func runningAgyPIDs(excludingPIDs: Set<Int32> = []) -> [Int32] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-eo", "pid=,comm=,args="]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-        } catch {
-            return []
+        parsePSOutput(agyProcesses(), excludingPIDs: excludingPIDs)
+    }
+
+    /// The user's processes named `agy`, a line each as `ps -o pid=,comm=,args=` prints them.
+    /// Read from the kernel: a run of `ps` takes 50 ms of processor time.
+    private static func agyProcesses() -> String {
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var query = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
+        var size = 0
+        guard sysctl(&query, 4, nil, &size, nil, 0) == 0 else { return "" }
+        // Room for processes started between the two calls.
+        var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
+        size = processes.count * stride
+        guard sysctl(&query, 4, &processes, &size, nil, 0) == 0 else { return "" }
+
+        var lines: [String] = []
+        var buffer = [UInt8](repeating: 0, count: Int(ARG_MAX))
+        for pid in processes.prefix(size / stride).map(\.kp_proc.p_pid) {
+            // The argument count, the program's path, zeros, then the arguments, each ended by a zero.
+            var query = [CTL_KERN, KERN_PROCARGS2, pid]
+            var length = buffer.count
+            guard sysctl(&query, 3, &buffer, &length, nil, 0) == 0, length > 4 else { continue }
+            let count = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+            var rest = Array(buffer[4..<length])[...]
+            func next() -> String {
+                let text = rest.prefix { $0 != 0 }
+                rest = rest.dropFirst(text.count + 1)
+                return String(decoding: text, as: UTF8.self)
+            }
+            let path = next()
+            rest = rest.drop { $0 == 0 }
+            guard count > 0 else { continue }
+            let name = next()
+            guard [path, name].contains(where: { $0 == "agy" || $0.hasSuffix("/agy") }) else { continue }
+            let arguments = [name] + (1..<count).map { _ in next() }
+            lines.append("\(pid) \(path) \(arguments.joined(separator: " "))".replacing("\n", with: " "))
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let text = String(decoding: data, as: UTF8.self)
-        return parsePSOutput(text, excludingPIDs: excludingPIDs)
+        return lines.joined(separator: "\n")
     }
 
     public static func parsePSOutput(_ output: String, excludingPIDs: Set<Int32> = []) -> [Int32] {

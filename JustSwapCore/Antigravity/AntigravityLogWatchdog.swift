@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// A real-time hard quota exhaustion signal detected in an Antigravity (`agy`) CLI log file.
 public struct AntigravityQuotaExhaustionSignal: Sendable, Equatable {
@@ -15,9 +16,26 @@ public struct AntigravityQuotaExhaustionSignal: Sendable, Equatable {
 
 /// Scans recent Antigravity (`agy`) CLI log tails (`~/.gemini/antigravity-cli/log/cli-*.log`)
 /// to detect HTTP 429 / `RESOURCE_EXHAUSTED` quota errors before `agy`'s long silent backoff.
-public struct AntigravityLogWatchdog: Sendable {
+/// Each look reads only what was written since the last one. It asks for the files' times:
+/// file-system events report a write only once `agy` closes its log.
+public final class AntigravityLogWatchdog: Sendable {
     public let homeDirectory: URL
     public let tailBytes: Int
+
+    private struct LogFile {
+        var stamp: FileStamp
+        /// Where the last entry starts: lines written later may belong to it.
+        var lastEntry: UInt64
+        var signal: AntigravityQuotaExhaustionSignal?
+    }
+
+    private struct Seen {
+        var folder: FileStamp?
+        var paths: [String] = []
+        var files: [String: LogFile] = [:]
+    }
+
+    private let seen = Mutex(Seen())
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -27,83 +45,116 @@ public struct AntigravityLogWatchdog: Sendable {
         self.tailBytes = max(1, tailBytes)
     }
 
-    /// Inspects `cli-*.log` files modified at or after `since` (newest first) and returns
-    /// the most recent hard quota exhaustion signal written at or after `since`.
+    /// Inspects `cli-*.log` files modified at or after `since` and returns the last hard quota
+    /// exhaustion signal written at or after `since`, from the newest file that holds one.
     public func detectRecentExhaustion(
         since: Date,
         now: Date = Date()
     ) -> AntigravityQuotaExhaustionSignal? {
-        let logDir = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true)
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: logDir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
+        let folder = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/log", isDirectory: true).path
+        return seen.withLock { seen in
+            // The folder's own time changes when a file in it is created, renamed or removed.
+            let stamp = FileStamp(folder)
+            if stamp != seen.folder, let names = try? FileManager.default.contentsOfDirectory(atPath: folder) {
+                seen.folder = stamp
+                seen.paths = names.filter { $0.hasPrefix("cli-") && $0.hasSuffix(".log") }.map { "\(folder)/\($0)" }
+                let paths = Set(seen.paths)
+                seen.files = seen.files.filter { paths.contains($0.key) }
+            }
 
-        let candidates: [(url: URL, mtime: Date)] = urls.compactMap { url in
-            let name = url.lastPathComponent
-            guard name.hasPrefix("cli-"), name.hasSuffix(".log") else { return nil }
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                  values.isRegularFile == true,
-                  let mtime = values.contentModificationDate,
-                  mtime >= since else {
-                return nil
+            var newest: (modified: Date, signal: AntigravityQuotaExhaustionSignal)?
+            for path in seen.paths {
+                guard let stamp = FileStamp(path), stamp.modified >= since else { continue }
+                if seen.files[path]?.stamp != stamp {
+                    seen.files[path] = read(path, stamp, after: seen.files[path], now: now)
+                }
+                guard let signal = seen.files[path]?.signal, signal.detectedAt >= since,
+                      newest.map({ ($0.modified, $0.signal.logFile) < (stamp.modified, path) }) ?? true else { continue }
+                newest = (stamp.modified, signal)
             }
-            return (url, mtime)
+            return newest?.signal
         }
-        .sorted { lhs, rhs in
-            if lhs.mtime != rhs.mtime {
-                return lhs.mtime > rhs.mtime
-            }
-            return lhs.url.lastPathComponent > rhs.url.lastPathComponent
+    }
+
+    /// Reads a changed file from its last known entry, at most the last `tailBytes`.
+    private func read(_ path: String, _ stamp: FileStamp, after last: LogFile?, now: Date) -> LogFile? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+
+        // A file that did not grow, or another one under the name, is read from its start.
+        let known = last.flatMap { $0.stamp.file == stamp.file && $0.stamp.size < stamp.size ? $0 : nil }
+        let tail = stamp.size > UInt64(tailBytes) ? stamp.size - UInt64(tailBytes) : 0
+        let entry = known?.lastEntry ?? 0
+        let start = tail > entry ? tail - 1 : entry
+        guard (try? handle.seek(toOffset: start)) != nil,
+              let data = try? handle.readToEnd() ?? Data() else { return nil }
+        var bytes = [UInt8](data)[...]
+        if tail > entry {
+            bytes = bytes[(bytes.firstIndex(of: 0x0A).map { $0 + 1 } ?? bytes.endIndex)...]
         }
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
+        let lastEntry = Self.lastEntryStart(in: bytes, now: now, calendar: calendar) ?? bytes.startIndex
+        return LogFile(
+            stamp: stamp,
+            lastEntry: start + UInt64(lastEntry),
+            signal: Self.lastSignal(in: bytes, path: path, now: now, calendar: calendar) ?? known?.signal
+        )
+    }
 
-        for candidate in candidates {
-            guard let tailText = readTail(of: candidate.url, maxBytes: tailBytes) else {
-                continue
-            }
+    private static func lastSignal(
+        in bytes: ArraySlice<UInt8>, path: String, now: Date, calendar: Calendar
+    ) -> AntigravityQuotaExhaustionSignal? {
+        guard mayReportExhaustion(bytes) else { return nil }
+        var entryTime: Date?
+        var entryLines: [String] = []
+        var signal: AntigravityQuotaExhaustionSignal?
 
-            var currentLineTimestamp: Date?
-            var entryLines: [String] = []
-            var latestSignal: AntigravityQuotaExhaustionSignal?
-
-            func flushEntry() {
-                guard !entryLines.isEmpty, let lineTime = currentLineTimestamp, lineTime >= since else {
-                    entryLines.removeAll(keepingCapacity: true)
-                    return
-                }
-                if let reason = Self.matchExhaustionLine(entryLines.joined(separator: "\n")) {
-                    latestSignal = AntigravityQuotaExhaustionSignal(
-                        logFile: candidate.url.path,
-                        reason: reason,
-                        detectedAt: lineTime
-                    )
-                }
-                entryLines.removeAll(keepingCapacity: true)
-            }
-
-            for rawLine in tailText.split(whereSeparator: \.isNewline) {
-                let line = String(rawLine)
-                if let parsedTimestamp = Self.parseGlogTimestamp(from: line, referenceDate: now, calendar: calendar) {
-                    flushEntry()
-                    currentLineTimestamp = parsedTimestamp
-                }
-                entryLines.append(line)
-            }
-            flushEntry()
-
-            if let latestSignal {
-                return latestSignal
-            }
+        func flushEntry() {
+            defer { entryLines.removeAll(keepingCapacity: true) }
+            let entry = entryLines.joined(separator: "\n")
+            guard let entryTime, mayReportExhaustion(Array(entry.utf8)[...]),
+                  let reason = matchExhaustionLine(entry) else { return }
+            signal = AntigravityQuotaExhaustionSignal(logFile: path, reason: reason, detectedAt: entryTime)
         }
 
+        for rawLine in String(decoding: bytes, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            if let time = parseGlogTimestamp(from: line, referenceDate: now, calendar: calendar) {
+                flushEntry()
+                entryTime = time
+            }
+            entryLines.append(line)
+        }
+        flushEntry()
+        return signal
+    }
+
+    private static func lastEntryStart(in bytes: ArraySlice<UInt8>, now: Date, calendar: Calendar) -> Int? {
+        var end = bytes.endIndex
+        while end > bytes.startIndex {
+            let start = bytes[..<(end - 1)].lastIndex(of: 0x0A).map { $0 + 1 } ?? bytes.startIndex
+            let head = bytes[start..<end].prefix(32).prefix { $0 != 0x0A }
+            if parseGlogTimestamp(from: String(decoding: head, as: UTF8.self), referenceDate: now, calendar: calendar) != nil {
+                return start
+            }
+            end = start
+        }
         return nil
+    }
+
+    /// Every entry `matchExhaustionLine` matches holds one of these.
+    private static let exhaustionMarks = [
+        "resource_exhausted", "quota reached", "quota limit reached",
+        "credits balance is too low", "out of ai credits", "daily or billing cap",
+    ].map { Array($0.utf8) }
+
+    private static func mayReportExhaustion(_ bytes: ArraySlice<UInt8>) -> Bool {
+        let lower = bytes.map { (0x41...0x5A).contains($0) ? $0 | 0x20 : $0 }
+        return lower.withUnsafeBytes { text in
+            exhaustionMarks.contains { memmem(text.baseAddress, text.count, $0, $0.count) != nil }
+        }
     }
 
     /// Matches hard quota exhaustion signatures across a log line or multi-line entry (case-insensitive).
@@ -116,7 +167,7 @@ public struct AntigravityLogWatchdog: Sendable {
             let lower = rawLine.lowercased()
 
             let hasResourceExhausted = lower.contains("resource_exhausted")
-            let has429 = containsCode429(in: lower)
+            let has429 = lower.contains("429") && containsCode429(in: lower)
             if hasResourceExhausted { sawResourceExhausted = true }
             if has429 { sawCode429 = true }
 
@@ -174,43 +225,6 @@ public struct AntigravityLogWatchdog: Sendable {
         guard let regex = code429Regex else { return false }
         let range = NSRange(lowercasedLine.startIndex..<lowercasedLine.endIndex, in: lowercasedLine)
         return regex.firstMatch(in: lowercasedLine, options: [], range: range) != nil
-    }
-
-    private func readTail(of url: URL, maxBytes: Int) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return nil
-        }
-        defer { try? handle.close() }
-
-        guard let fileSize = try? handle.seekToEnd() else {
-            return nil
-        }
-        if fileSize == 0 {
-            return nil
-        }
-
-        let limit = UInt64(maxBytes)
-        let startedMidFile = fileSize > limit
-        let startOffset: UInt64 = startedMidFile ? (fileSize - limit - 1) : 0
-
-        do {
-            try handle.seek(toOffset: startOffset)
-            guard let rawData = try handle.readToEnd(), !rawData.isEmpty else {
-                return nil
-            }
-            var data = rawData
-            if startedMidFile {
-                if data.first == 0x0A {
-                    data.removeFirst()
-                } else if let firstNewline = data.firstIndex(of: 0x0A),
-                          data.index(after: firstNewline) < data.endIndex {
-                    data = data[data.index(after: firstNewline)...]
-                }
-            }
-            return String(decoding: data, as: UTF8.self)
-        } catch {
-            return nil
-        }
     }
 
     /// Parses a leading glog timestamp (`I1216 13:42:08.501393`, `E1216 ...`, `W1216 ...`, `F1216 ...`)

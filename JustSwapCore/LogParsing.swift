@@ -22,17 +22,31 @@ public enum SwapLog {
         return text
     }
 
-    private static let stampFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return f
-    }()
-
     /// "2026-11-05 10:59:26,862 - INFO - …" → the local time of the line.
     public static func lineDate(_ line: Substring) -> Date? {
-        guard line.count >= 19 else { return nil }
-        return stampFormatter.date(from: String(line.prefix(19)))
+        let text = Array(line.utf8.prefix(19))
+        guard text.count == 19, text[4] == UInt8(ascii: "-"), text[7] == UInt8(ascii: "-"), text[10] == UInt8(ascii: " "),
+              text[13] == UInt8(ascii: ":"), text[16] == UInt8(ascii: ":") else { return nil }
+        func number(_ range: Range<Int>, _ valid: ClosedRange<Int32>) -> Int32? {
+            var value: Int32 = 0
+            for digit in text[range] {
+                guard (0x30...0x39).contains(digit) else { return nil }
+                value = value * 10 + Int32(digit - 0x30)
+            }
+            return valid.contains(value) ? value : nil
+        }
+        guard let year = number(0..<4, 1970...9999), let month = number(5..<7, 1...12), let day = number(8..<10, 1...31),
+              let hour = number(11..<13, 0...23), let minute = number(14..<16, 0...59), let second = number(17..<19, 0...59)
+        else { return nil }
+        var time = tm()
+        time.tm_year = year - 1900
+        time.tm_mon = month - 1
+        time.tm_mday = day
+        time.tm_hour = hour
+        time.tm_min = minute
+        time.tm_sec = second
+        time.tm_isdst = -1
+        return Date(timeIntervalSince1970: TimeInterval(mktime(&time)))
     }
 
     public struct Line: Identifiable, Sendable, Equatable {
@@ -42,8 +56,9 @@ public enum SwapLog {
         public var message: String
     }
 
-    public static func lines(_ text: String) -> [Line] {
-        text.split(separator: "\n", omittingEmptySubsequences: true).enumerated().map { i, raw in
+    /// The lines of a log, or only the `last` ones.
+    public static func lines(_ text: String, last: Int = .max) -> [Line] {
+        text.split(separator: "\n", omittingEmptySubsequences: true).enumerated().suffix(last).map { i, raw in
             let parts = raw.components(separatedBy: " - ")
             if parts.count >= 3, let d = lineDate(raw) {
                 return Line(id: i, date: d, level: parts[1], message: parts[2...].joined(separator: " - "))

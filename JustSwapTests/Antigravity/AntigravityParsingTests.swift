@@ -222,6 +222,24 @@ struct AntigravityParsingTests {
         #expect(AntigravityProcessScanner.parsePSOutput(ps) == [101, 107, 112, 113, 114, 117, 118, 119, 120])
     }
 
+    @Test func processScannerFindsARunningAgy() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // A link: macOS kills a copy of its own programs at their start.
+        let agy = folder.appendingPathComponent("agy")
+        try FileManager.default.createSymbolicLink(atPath: agy.path, withDestinationPath: "/bin/sleep")
+        let process = Process()
+        process.executableURL = agy
+        process.arguments = ["60"]
+        try process.run()
+        defer {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        #expect(AntigravityProcessScanner.runningAgyPIDs().contains(process.processIdentifier))
+    }
+
     @Test func httpStatusMatcherAnchors429And401() {
         #expect(AntigravityUsageService.matchesHTTPStatus(429, in: "http 429 too many requests"))
         #expect(AntigravityUsageService.matchesHTTPStatus(429, in: #"{"code":429}"#))

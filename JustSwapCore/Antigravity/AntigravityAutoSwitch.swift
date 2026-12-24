@@ -294,8 +294,7 @@ public actor AntigravityAutoSwitchEngine {
         defer { evaluationInFlight = false }
 
         let checkNow = overrideNow ?? now()
-        let initialPIDs = Set(cli.runningAgyPIDs())
-        guard await canEvaluateAutomaticSwitch(), !initialPIDs.isEmpty else { return nil }
+        guard await canEvaluateAutomaticSwitch() else { return nil }
 
         guard let signal = detectExhaustion(lastWatchdogEventDate, checkNow),
               signal.detectedAt >= lastWatchdogEventDate else {
@@ -305,6 +304,8 @@ public actor AntigravityAutoSwitchEngine {
         if let retryAt = lastWatchdogRetryAt, checkNow < retryAt {
             return nil
         }
+        let initialPIDs = Set(cli.runningAgyPIDs())
+        guard !initialPIDs.isEmpty else { return nil }
         // Keep unconfirmed/backoff counters intact so repeated 429 lines cannot defeat
         // the cap or hammer active usage refresh.
 

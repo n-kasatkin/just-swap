@@ -77,6 +77,23 @@ public struct AccountKey: Hashable, Codable, Sendable {
     }
 }
 
+/// Who Claude Code is signed in as, from `~/.claude.json`.
+public struct ClaudeLogin: Decodable, Sendable, Equatable {
+    struct Account: Decodable, Sendable, Equatable {
+        var emailAddress: String?
+        var organizationUuid: String?
+    }
+
+    var oauthAccount: Account?
+
+    /// Nil while the file can't be read or is only half written.
+    public init?(contentsOf path: String) {
+        guard let data = FileManager.default.contents(atPath: path),
+              let login = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        self = login
+    }
+}
+
 public struct AccountRow: Codable, Sendable, Equatable, Identifiable {
     public var number: Int
     public var email: String

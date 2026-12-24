@@ -1,3 +1,4 @@
+import AppKit
 import JustSwapCore
 import Foundation
 import Observation
@@ -65,7 +66,9 @@ final class AppModel {
     @ObservationIgnored private let notifier = Notifier()
     @ObservationIgnored private let eventStore = SwitchEventStore()
     @ObservationIgnored private var timers: [Timer] = []
-    @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
+    @ObservationIgnored private var watched: [String: FileStamp] = [:]
+    @ObservationIgnored private var claudeLogin: ClaudeLogin?
+    @ObservationIgnored private var readLogs: [FileStamp?] = []
     @ObservationIgnored private var loadInFlight = false
     /// A reload asked for while another load ran: done once that one ends.
     @ObservationIgnored private var reloadQueued = false
@@ -149,8 +152,19 @@ final class AppModel {
             applyAutoEnabled()
         }
         Task { await reloadAll() }
-        // Display refresh from stored values only; never spends quota.
-        schedule(every: 30, tolerance: 5) { await $0.reload() }
+        // Display refresh from stored values only; never spends quota. With nothing open the
+        // list changes only with the watched files, and every read starts the core.
+        schedule(every: 30, tolerance: 5) {
+            if NSApp.showsContent || $0.listError != nil { await $0.reload() }
+        }
+        _ = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let loadedAt = self.loadedAt, Date().timeIntervalSince(loadedAt) > 5 else { return }
+                Task { await self.reload() }
+            }
+        }
         // Cheap stat of the files a switch or a fetch rewrites.
         schedule(every: 1, tolerance: 0.5) { $0.checkWatchedFiles() }
         Task { coreVersion = try? await client.version() }
@@ -266,31 +280,35 @@ final class AppModel {
     }
 
     func reloadLog() {
+        let stamps = [SwapLog.logURL, SwapLog.rotatedURL, eventStore.url].map { FileStamp($0.path) }
+        guard stamps != readLogs else { return }
+        readLogs = stamps
         let text = SwapLog.tail(SwapLog.logURL, maxBytes: 512 * 1024)
-        let lines = SwapLog.lines(text)
-        logLines = Array(lines.suffix(400))
+        logLines = SwapLog.lines(text, last: 400)
         samples = SwapLog.usageSamples(text)
         let older = SwapLog.tail(SwapLog.rotatedURL, maxBytes: 512 * 1024)
         history = SwitchRecord.merge(log: SwapLog.switches(older) + SwapLog.switches(text), events: eventStore.load())
     }
 
     private func checkWatchedFiles() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let claude = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json").path
         let paths = [
             SwapLog.directory.appendingPathComponent("sequence.json").path,
             SwapLog.directory.appendingPathComponent("cache/usage.json").path,
-            home.appendingPathComponent(".claude.json").path,
+            claude,
             SwapLog.logURL.path,
         ]
         var changed = false, logChanged = false
-        for p in paths {
-            let m = (try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate]) as? Date
-            if let m, watchedMtimes[p] != m {
-                if watchedMtimes[p] != nil {
-                    if p == SwapLog.logURL.path { logChanged = true } else { changed = true }
-                }
-                watchedMtimes[p] = m
+        for path in paths {
+            guard let stamp = FileStamp(path), watched[path] != stamp else { continue }
+            let first = watched.updateValue(stamp, forKey: path) == nil
+            if path == claude {
+                // Claude Code rewrites this file all the time; the list shows only who is signed in.
+                guard let login = ClaudeLogin(contentsOf: path), login != claudeLogin else { continue }
+                claudeLogin = login
             }
+            guard !first else { continue }
+            if path == SwapLog.logURL.path { logChanged = true } else { changed = true }
         }
         if logChanged { reloadLog() }
         if changed { Task { await reload() } }
@@ -621,4 +639,9 @@ struct AutoLogItem: Identifiable {
             return nil
         }
     }
+}
+
+extension NSApplication {
+    /// The popover or a window of the app is open. The status item's own window can't become key.
+    var showsContent: Bool { windows.contains { $0.isVisible && $0.canBecomeKey } }
 }

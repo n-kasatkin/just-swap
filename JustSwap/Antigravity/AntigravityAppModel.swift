@@ -43,7 +43,8 @@ final class AntigravityAppModel {
     @ObservationIgnored private var lastNotifiedAtByKey: [String: Date] = [:]
     @ObservationIgnored private let notificationDedupeSeconds: TimeInterval = 1800
     @ObservationIgnored private var timers: [Timer] = []
-    @ObservationIgnored private var watchedMtimes: [String: Date] = [:]
+    @ObservationIgnored private var watched: [FileStamp?] = []
+    @ObservationIgnored private var readLogs: [FileStamp?] = []
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var startupComplete = false
     @ObservationIgnored private var eventTask: Task<Void, Never>?
@@ -72,7 +73,6 @@ final class AntigravityAppModel {
     var nextPollAt: Date?
     var lastDecision: String?
     var history: [AntigravitySwitchRecord] = []
-    var logLines: [String] = []
     var parsedLogLines: [SwapLog.Line] = []
     var unclaimed: [AntigravityUnclaimedEntry] = []
     var loadedAt: Date?
@@ -427,29 +427,14 @@ final class AntigravityAppModel {
 
     // MARK: - File Watcher & Reloading
 
-    private func watchedPaths() -> [String] {
-        [
-            vault.accountsURL.path,
-            vault.settingsURL.path,
-            vault.cacheDirectoryURL.appendingPathComponent("usage.json").path,
-            vault.switchesURL.path,
-            vault.logURL.path,
-        ]
-    }
-
     private func checkWatchedFiles() {
-        let fm = FileManager.default
-        var changed = false
-        for path in watchedPaths() {
-            let mtime = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date
-            if watchedMtimes[path] != mtime {
-                watchedMtimes[path] = mtime
-                changed = true
-            }
-        }
-        if changed {
-            Task { await reloadAll() }
-        }
+        let stamps = [
+            vault.accountsURL, vault.settingsURL, vault.cacheDirectoryURL.appendingPathComponent("usage.json"),
+            vault.switchesURL, vault.logURL,
+        ].map { FileStamp($0.path) }
+        guard stamps != watched else { return }
+        watched = stamps
+        Task { await reloadAll() }
     }
 
     func reloadAll() async {
@@ -521,15 +506,11 @@ final class AntigravityAppModel {
     }
 
     func reloadHistoryAndLog() {
+        let stamps = [vault.switchesURL, vault.logURL].map { FileStamp($0.path) }
+        guard stamps != readLogs else { return }
+        readLogs = stamps
         history = vault.readSwitchHistory(limit: 100)
-        let parsed = vault.readLogLines(maxBytes: 256 * 1024)
-        parsedLogLines = parsed
-        logLines = parsed.map { line in
-            if let d = line.date {
-                return "\(Format.clock(d, seconds: true)) [\(line.level)] \(line.message)"
-            }
-            return line.message
-        }
+        parsedLogLines = vault.readLogLines(maxBytes: 256 * 1024)
     }
 
     func loadUnclaimed() async {

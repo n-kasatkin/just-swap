@@ -216,12 +216,15 @@ final class AntigravityAppModel {
         schedule(every: 1, tolerance: 0.5) { model in
             model.checkWatchedFiles()
         }
-        // At rest the limits are read less often; a window that opens gets the overdue ones at once.
+        // A closed window loads neither history nor log, and at rest the limits are read less often:
+        // a window that opens gets them, and the overdue limits, at once.
         _ = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.accounts.contains(where: {
+                guard let self else { return }
+                self.reloadHistoryAndLog()
+                guard self.accounts.contains(where: {
                     ($0.active || $0.isEnabled && $0.quarantine == nil) && ($0.nextAttemptAt ?? .distantPast) <= Date()
                 }) else { return }
                 Task { [engine = self.engine] in await engine.wake() }
@@ -456,7 +459,7 @@ final class AntigravityAppModel {
     func reloadAll() async {
         await reload()
         await loadConfig()
-        reloadHistoryAndLog()
+        if NSApp.showsContent { reloadHistoryAndLog() }
         await loadUnclaimed()
     }
 

@@ -1742,6 +1742,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         for key in ["HERDR_CONFIG_PATH", "HERDR_SOCKET", "XDG_RUNTIME_DIR"] {
             if let v = environment[key] { env[key] = v }
         }
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         let extraDirs = [
             "/opt/homebrew/opt/herdr/bin",
             homeDirectory.appendingPathComponent(".gemini/antigravity-cli/bin").path,

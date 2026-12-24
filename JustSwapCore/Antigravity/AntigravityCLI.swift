@@ -174,6 +174,8 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
     ) {
         self.explicitBinaryURL = binaryURL
         var env = CoreEnvironment.make(from: environment, home: homeDirectory.path)
+        // A usage check or a sign-in must not update agy as a side effect.
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         let agyBin = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/bin").path
         let existingPath = env["PATH"] ?? ""
         if !existingPath.split(separator: ":").contains(Substring(agyBin)) {

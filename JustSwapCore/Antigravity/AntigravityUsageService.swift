@@ -761,6 +761,7 @@ public actor AntigravityUsageService {
     /// first, evenly over the half hour. Returns whether it read any.
     func refreshDue(_ accounts: [AntigravityAccount], atRest: Bool) async -> Bool {
         let watched = accounts.filter(\.active) + accounts.filter { !$0.active && $0.isEnabled && $0.quarantine == nil }
+        let interval = AntigravityPollPolicy.restInterval
         var read = false
         var lastTry = Date.distantPast
         var resting: [(slot: Int, lastTry: Date)] = []
@@ -768,17 +769,16 @@ public actor AntigravityUsageService {
             let entry = await store.entry(for: account.email)
             if let attempt = entry.lastAttemptAt { lastTry = max(lastTry, attempt) }
             guard entry.needsReading(now: now()) else { continue }
-            if atRest, entry.canRest(isActive: account.active, now: now()), let attempt = entry.lastAttemptAt {
+            if atRest, entry.canRest(isActive: account.active, now: now()),
+               let attempt = entry.lastAttemptAt, now().timeIntervalSince(attempt) < interval {
                 resting.append((account.number, attempt))
             } else {
                 _ = try? await refreshSlot(account.number)
                 read = true
             }
         }
-        let interval = AntigravityPollPolicy.restInterval
         guard !read, let next = resting.min(by: { $0.lastTry < $1.lastTry }),
-              now().timeIntervalSince(next.lastTry) >= interval
-                || now().timeIntervalSince(lastTry) >= interval / Double(watched.count) else { return read }
+              now().timeIntervalSince(lastTry) >= interval / Double(watched.count) else { return read }
         _ = try? await refreshSlot(next.slot)
         return true
     }

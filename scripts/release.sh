@@ -4,7 +4,8 @@
 # Usage: scripts/release.sh [--publish] VERSION
 #   Without --publish it stops after printing the `gh release create` command; with it, it runs it.
 # Needs: a "Developer ID Application" identity of team 3V43DGM2S6 in the Keychain, the notarytool
-# keychain profile just-swap-notary, and gh logged in as n-kasatkin.
+# keychain profile just-swap-notary or, without it, the `asc` CLI signed in to App Store Connect,
+# and gh logged in as n-kasatkin.
 # Sourcing the script only defines its functions (scripts/measure.sh reuses make_dmg).
 set -euo pipefail
 
@@ -43,13 +44,15 @@ preflight() { # version
     || die "VERSION $version does not match MARKETING_VERSION \"$current\" in project.yml. To bump, set MARKETING_VERSION: \"$version\" (and raise CURRENT_PROJECT_VERSION) in project.yml, commit, then rerun."
   [[ -n "$(developer_id)" ]] \
     || die "no valid 'Developer ID Application: … ($TEAM_ID)' signing identity in the Keychain. Create it in Xcode > Settings > Accounts > Manage Certificates (Account Holder), then rerun."
-  xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 \
+  has_profile || asc notarization list --limit 1 >/dev/null 2>&1 \
     || die "notarytool keychain profile '$NOTARY_PROFILE' is missing or rejected. Create it with: xcrun notarytool store-credentials $NOTARY_PROFILE --apple-id <Apple ID> --team-id $TEAM_ID"
   gh_token >/dev/null 2>&1 \
     || die "gh has no login for $GH_OWNER. Run: gh auth login --hostname github.com (as $GH_OWNER)"
   [[ "$(GH_TOKEN="$(gh_token)" gh api user --jq .login 2>/dev/null)" == "$GH_OWNER" ]] \
     || die "the stored gh token for $GH_OWNER does not authenticate as $GH_OWNER. Run: gh auth refresh --hostname github.com --user $GH_OWNER"
 }
+
+has_profile() { xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; }
 
 # SHA-1 of the team's Developer ID Application identity, so another team's never signs.
 developer_id() {
@@ -150,6 +153,12 @@ make_dmg() { # app, output dmg, [signing identity]
 
 notarize() { # file
   local result status id
+  if ! has_profile; then
+    result="$(asc notarization submit --file "$1" --wait)" || die "asc notarization submit failed"
+    echo "  $result"
+    [[ "$(jq -r '.data.attributes.status // .status' <<<"$result")" == Accepted ]] || die "notarization was not accepted"
+    return
+  fi
   # One retry: the upload's first connection can time out (e.g. while a firewall prompt is open).
   result="$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format plist)" \
     || result="$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format plist)" \
@@ -201,7 +210,7 @@ main() {
   while (($#)); do
     case "$1" in
       --publish) publish=1 ;;
-      -h | --help) sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h | --help) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
       -*) die "unknown option $1" ;;
       *) [[ -z "$version" ]] || die "only one VERSION"; version="$1" ;;
     esac

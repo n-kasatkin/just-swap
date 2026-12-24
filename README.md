@@ -24,6 +24,8 @@
 
 You can also switch by hand, hold an account out of rotation, rename, reorder, add or remove accounts, or turn autoswitch off, all from the popover.
 
+When the Antigravity account changes, just swap restarts the `agy` sessions open in Herdr in the same conversation and mode; a session whose mode can't be seen on its screen comes back in manual review.
+
 ## Why it's light
 
 - The menu bar app is native SwiftUI, 3.7 MiB of code. No Electron, no web view.

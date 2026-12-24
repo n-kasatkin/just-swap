@@ -22,6 +22,12 @@ private let foregroundAgyProcess = ProcessResult(
     stderr: Data()
 )
 
+/// agy's screen: the end of the answer, the prompt box and the status lines under it.
+private func agyScreen(_ status: String, answer: String = "  Done.", input: String = "") -> String {
+    let rule = String(repeating: "─", count: 80)
+    return "\(answer)\n\(rule)\n> \(input)\n\(rule)\n\(status)"
+}
+
 private final class HerdrListCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var listCallCount = 0
@@ -190,6 +196,9 @@ struct AntigravityHerdrRestarterTests {
                 if args.starts(with: ["pane", "process-info"]) {
                     return foregroundAgyProcess
                 }
+                if args.starts(with: ["pane", "read"]) {
+                    return ProcessResult(status: 0, stdout: Data(agyScreen("auto mode").utf8), stderr: Data())
+                }
                 return ProcessResult(status: 0, stdout: Data("{\"ok\":true}".utf8), stderr: Data())
             },
             sleepHandler: { _ in }
@@ -347,38 +356,38 @@ struct AntigravityHerdrRestarterTests {
             try createConversationDatabase(id, home: home)
         }
         // 1. Snapshot parsing across all execution modes, ANSI escapes, JSON envelope,
-        // bracketed badges, bottom-4-line window, Unicode case-folding, and approval prompt.
+        // bracketed badges, agy's own places, Unicode case-folding, and approval prompt.
         let autoSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
-            "\u{1B}[32mauto mode\u{1B}[0m · gemini-3-pro · \u{1B}[36maccount: alice.dev\u{1B}[0m (84% left)"
+            agyScreen("\u{1B}[32mauto mode\u{1B}[0m · gemini-3-pro · \u{1B}[36maccount: alice.dev\u{1B}[0m (84% left)")
         )
         #expect(autoSnap.mode == "auto")
         #expect(autoSnap.modeFound == true)
         #expect(autoSnap.accountShortName == "alice.dev")
         #expect(autoSnap.approvalPending == false)
 
-        let acceptSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("accept edits · claude-opus · account: alice (50%)")
+        let acceptSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("accept edits · claude-opus · account: alice (50%)"))
         #expect(acceptSnap.mode == "accept-edits")
         #expect(acceptSnap.modeFound == true)
         #expect(acceptSnap.accountShortName == "alice")
 
-        let planSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("ExampleCity · plan [no sandbox] · account: alice.dev (80%)")
+        let planSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("ExampleCity · plan [no sandbox] · account: alice.dev (80%)"))
         #expect(planSnap.mode == "plan")
         #expect(planSnap.modeFound == true)
         #expect(planSnap.accountShortName == "alice.dev")
 
-        let autoNoSandboxSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("auto mode [no sandbox]")
+        let autoNoSandboxSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("auto mode [no sandbox]"))
         #expect(autoNoSandboxSnap.mode == "auto")
         #expect(autoNoSandboxSnap.modeFound == true)
 
-        let proseSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("use auto mode to run tests · gemini-3-pro")
+        let proseSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("use auto mode to run tests · gemini-3-pro"))
         #expect(proseSnap.mode == nil)
         #expect(proseSnap.modeFound == false)
 
-        let bypassSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("bypass! · gemini-3-pro")
+        let bypassSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("bypass! · gemini-3-pro"))
         #expect(bypassSnap.mode == "bypass")
         #expect(bypassSnap.modeFound == true)
 
-        let manualSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot("auto mode\nmanual review · gemini-3-pro")
+        let manualSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(agyScreen("manual review · gemini-3-pro", answer: "auto mode"))
         #expect(manualSnap.mode == nil)
         #expect(manualSnap.modeFound == true)
 
@@ -391,15 +400,16 @@ struct AntigravityHerdrRestarterTests {
         #expect(scrollbackNoiseSnap.accountShortName == nil)
 
         let approvalSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
-            "[Approval required] Allow shell command?\nauto mode · account: bob (70%)"
+            agyScreen("[Approval required] Allow shell command?\nauto mode · account: bob (70%)")
         )
         #expect(approvalSnap.approvalPending == true)
         #expect(approvalSnap.mode == "auto")
         #expect(approvalSnap.modeFound == true)
         #expect(approvalSnap.accountShortName == "bob")
 
+        let escapedScreen = agyScreen("auto mode · account: carol (90% left)").replacingOccurrences(of: "\n", with: "\\n")
         let jsonEnvelopeSnap = AntigravityHerdrRestarter.parsePaneStatusSnapshot(
-            #"{"result":{"type":"pane_read","read":{"text":"auto mode · account: carol (90% left)"}}}"#
+            #"{"result":{"type":"pane_read","read":{"text":"\#(escapedScreen)"}}}"#
         )
         #expect(jsonEnvelopeSnap.mode == "auto")
         #expect(jsonEnvelopeSnap.modeFound == true)
@@ -440,13 +450,13 @@ struct AntigravityHerdrRestarterTests {
                     case "w1:p2":
                         return ProcessResult(
                             status: 0,
-                            stdout: Data("auto mode · gemini-3-pro · account: alice.dev (84% left)".utf8),
+                            stdout: Data(agyScreen("auto mode · gemini-3-pro · account: alice.dev (84% left)").utf8),
                             stderr: Data()
                         )
                     case "w1:p4":
                         return ProcessResult(
                             status: 0,
-                            stdout: Data("manual review · gemini-3-pro · account: alice.dev (84% left)".utf8),
+                            stdout: Data(agyScreen("manual review · gemini-3-pro · account: alice.dev (84% left)").utf8),
                             stderr: Data()
                         )
                     default:
@@ -503,29 +513,80 @@ struct AntigravityHerdrRestarterTests {
         #expect(stuckResult.failedPanes[0].reason.contains("did not exit cleanly"))
     }
 
-    @Test("A manual review session starts with that mode stated, beside its own settings")
-    func statesManualReview() async throws {
-        let started = OSAllocatedUnfairLock(initialState: [[String]]())
+    @Test("A session comes back in the mode its screen shows, or in manual review with a warning", arguments: [
+        (agyScreen("manual review · gemini-3-pro"),
+         ["--settings", #"{"agentMode":"","verbosity":"low"}"#], false),
+        (agyScreen("gemini-3-pro · ~/work"),
+         ["--settings", #"{"agentMode":"","verbosity":"low"}"#], true),
+        (agyScreen("gemini-3-pro · ~/work", answer: "  Such a session shows\n  bypass!"),
+         ["--settings", #"{"agentMode":"","verbosity":"low"}"#], true),
+        (agyScreen("gemini-3-pro · ~/work", input: "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"),
+         ["--mode", "auto", "--settings", #"{"verbosity":"low"}"#], false),
+    ])
+    func comesBackInTheModeOnScreen(screen: String, flags: [String], warned: Bool) async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("c1", home: home)
+        let interrupted = OSAllocatedUnfairLock(initialState: false)
+        let started = OSAllocatedUnfairLock(initialState: [String]())
         let restarter = AntigravityHerdrRestarter(
             environment: ["AGY_PATH": "/bin/echo"],
-            homeDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
-            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
             commandRunner: { _, args, _ in
+                var output = screen
                 if args == ["--help"] { return agyHelp }
                 if args == ["agent", "list"] {
-                    return ProcessResult(status: 0, stdout: Data(#"{"result":{"agents":[]}}"#.utf8), stderr: Data())
+                    output = interrupted.withLock { $0 } ? #"{"result":{"agents":[]}}"#
+                        : #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","cwd":"/nowhere","status":"idle","agent_session":{"value":"c1"}}]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    output = #"{"result":{"process_info":{"foreground_processes":[{"name":"agy","pid":77,"argv":["agy","--dangerously-skip-permissions","--settings","{\"agentMode\":\"\",\"verbosity\":\"low\"}"]}]}}}"#
+                } else if args.starts(with: ["pane", "send-keys"]) {
+                    interrupted.withLock { $0 = true }
+                } else if args.starts(with: ["agent", "start"]) {
+                    started.withLock { $0 = args }
                 }
-                started.withLock { $0.append(args) }
-                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
             },
             sleepHandler: { _ in }
         )
-        var pane = AntigravityHerdrPane(paneID: "w1:p1", conversationID: "c1",
-                                        extraArgs: ["--settings", #"{"verbosity":"low"}"#])
-        pane.modeExplicitlyManual = true
-        _ = await restarter.launchAgyPanes([pane])
-        #expect(started.withLock { $0 }.first?.suffix(3)
-            == ["--conversation=c1", "--settings", #"{"agentMode":"","verbosity":"low"}"#])
+        let result = await restarter.resumeAgyPanes([
+            AntigravityHerdrPane(paneID: "p1", conversationID: "c1", status: "idle")
+        ])
+        #expect(Array(started.withLock { $0 }.suffix(flags.count + 1)) == ["--conversation=c1"] + flags)
+        #expect(result.warnings.contains { $0.contains("p1") } == warned)
+    }
+
+    @Test("A manual review session started with a settings file stays open")
+    func settingsFileKeepsManualReviewOpen() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try createConversationDatabase("c1", home: home)
+        let interrupted = OSAllocatedUnfairLock(initialState: false)
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: home,
+            binaryResolver: { URL(fileURLWithPath: "/tmp/herdr") },
+            commandRunner: { _, args, _ in
+                var output = agyScreen("manual review · gemini-3-pro")
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    output = interrupted.withLock { $0 } ? #"{"result":{"agents":[]}}"#
+                        : #"{"result":{"agents":[{"pane_id":"p1","agent":"agy","cwd":"/nowhere","status":"idle","agent_session":{"value":"c1"}}]}}"#
+                } else if args.starts(with: ["pane", "process-info"]) {
+                    output = #"{"result":{"process_info":{"foreground_processes":[{"name":"agy","pid":77,"argv":["agy","--conversation","c1","--settings","own.json"]}]}}}"#
+                } else if args.starts(with: ["pane", "send-keys"]) {
+                    interrupted.withLock { $0 = true }
+                }
+                return ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        let result = await restarter.stopAgyPanes(
+            [AntigravityHerdrPane(paneID: "p1", conversationID: "c1", status: "idle")], allowInterruptWorking: true
+        )
+        #expect(result.blockedPanes.first?.reason.contains("settings") == true)
+        #expect(interrupted.withLock { $0 } == false)
     }
 
     @Test("Preserves flags and recreates a missing tab when resuming")
@@ -575,7 +636,7 @@ struct AntigravityHerdrRestarterTests {
                     return ProcessResult(status: 0, stdout: Data(agyProcessInfoJSON.utf8), stderr: Data())
                 }
                 if args.prefix(2) == ["pane", "read"] {
-                    return ProcessResult(status: 0, stdout: Data("auto mode · gemini-3-pro".utf8), stderr: Data())
+                    return ProcessResult(status: 0, stdout: Data(agyScreen("auto mode · gemini-3-pro").utf8), stderr: Data())
                 }
                 if args.prefix(2) == ["agent", "start"] && args.contains("w1:p5") {
                     return ProcessResult(status: 1, stdout: Data(paneNotFoundErr.utf8), stderr: Data())
@@ -623,7 +684,7 @@ struct AntigravityHerdrRestarterTests {
             },
             sleepHandler: { _ in }
         )
-        let original = AntigravityHerdrPane(paneID: "w1:p5", conversationID: "conv-work-5")
+        let original = AntigravityHerdrPane(paneID: "w1:p5", conversationID: "conv-work-5", executionMode: "auto")
         let launch = await restarter.launchAgyPanes([original])
         var replacement = original
         replacement.paneID = "w1:p99"
@@ -907,8 +968,8 @@ struct AntigravityHerdrRestarterTests {
         #expect(remaining.panes.first?.conversationID == "one")
     }
 
-    @Test("Preserves extended flags, ignores values of skipped flags, stops at --, and extracts fallback mode")
-    func preservesExtendedFlagsAndFallbackMode() {
+    @Test("Preserves extended flags, ignores values of skipped flags and stops at --")
+    func preservesExtendedFlags() {
         let extracted = AntigravityHerdrRestarter.extractPreservedFlags(
             fromArguments: [
                 "agy", "--agent", "coder", "--project", "p1", "--sandbox", "--no-server",
@@ -923,8 +984,6 @@ struct AntigravityHerdrRestarterTests {
             "--settings", "/tmp/s.json", "--add-dir", "/tmp/d1",
             "--sandbox", "--no-server", "--disable-slash-commands",
         ])
-        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--mode", "auto", "-p", "--mode plan"]) == "auto")
-        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--dangerously-skip-permissions"]) == "bypass")
     }
 
     @Test("Snapshot details detect quota menus without matching benign statusline or inline prose")
@@ -932,6 +991,7 @@ struct AntigravityHerdrRestarterTests {
         let quotaMenu = """
         Quota limit reached
         Upgrade to keep going
+          ↑/↓ Navigate · enter Select · esc Close
         account: alice (Google AI Pro) · ctx 40%
         """
         let q = AntigravityHerdrRestarter.parsePaneSnapshotDetails(quotaMenu)
@@ -1074,12 +1134,6 @@ struct AntigravityHerdrRestarterTests {
         #expect(inspected.panes.allSatisfy { !$0.isQuotaBlocked })
     }
 
-    @Test("extractExecutionMode does not swallow following flag when value is missing")
-    func extractExecutionModeDoesNotSwallowFollowingFlag() {
-        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--model", "--dangerously-skip-permissions"]) == "bypass")
-        #expect(AntigravityHerdrRestarter.extractExecutionMode(fromArguments: ["agy", "--mode", "--dangerously-skip-permissions"]) == "bypass")
-    }
-
     @Test("submitPrompt classifies real herdr 0.9.5 retryable and post-delivery error codes")
     func submitPromptClassifiesRealHerdrRetryableAndPostDeliveryCodes() async throws {
         for code in ["agent_pane_busy", "agent_pane_unavailable", "agent_not_ready"] {
@@ -1198,8 +1252,8 @@ struct AntigravityHerdrRestarterTests {
         #expect(!ctrlCSent.withLock { $0 })
     }
 
-    @Test("SIGTERM escalation updates status to working and preserves live mode when footer scrolls away")
-    func sigtermUpdatesStatusAndKeepsLiveMode() async throws {
+    @Test("SIGTERM escalation updates status to working, and the last look before the first key decides the mode")
+    func sigtermUpdatesStatusAndLastLookDecidesMode() async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         try createConversationDatabase("conv-sig", home: home)
@@ -1246,9 +1300,11 @@ struct AntigravityHerdrRestarterTests {
             shouldEscalate: { true }
         )
         #expect(result.restartedPanes.first?.status == "working")
-        #expect(result.restartedPanes.first?.executionMode == "auto")
+        #expect(result.restartedPanes.first?.executionMode == nil)
+        #expect(result.restartedPanes.first?.modeExplicitlyManual == false)
 
-        // Explicit manual review observed on inspect must not fall back to argv --dangerously-skip-permissions.
+        // The user turns to manual review between the stop's first look and its first key.
+        let manualReads = OSAllocatedUnfairLock(initialState: 0)
         let manualCalls = OSAllocatedUnfairLock(initialState: 0)
         var manualRestarter = AntigravityHerdrRestarter(
             environment: ["AGY_PATH": "/bin/echo"],
@@ -1268,8 +1324,8 @@ struct AntigravityHerdrRestarterTests {
                     return ProcessResult(status: 0, stdout: Data(json.utf8), stderr: Data())
                 }
                 if args.prefix(2) == ["pane", "read"] {
-                    let count = manualCalls.withLock { $0 }
-                    let text = count == 1 ? "manual review · gemini-3-pro" : "scrolled output without mode badge"
+                    let count = manualReads.withLock { $0 += 1; return $0 }
+                    let text = agyScreen(count <= 2 ? "auto mode · gemini-3-pro" : "manual review · gemini-3-pro")
                     return ProcessResult(status: 0, stdout: Data(text.utf8), stderr: Data())
                 }
                 return ProcessResult(status: 0, stdout: Data(), stderr: Data())
@@ -1279,10 +1335,10 @@ struct AntigravityHerdrRestarterTests {
         )
         manualRestarter.processIdentity = { _ in .running(path: "/Users/x/.local/bin/agy", seconds: 1, microseconds: 1) }
         let inspectedManual = await manualRestarter.inspectAgyPanes()
-        #expect(inspectedManual.panes.first?.executionMode == nil)
-        #expect(inspectedManual.panes.first?.modeExplicitlyManual == true)
+        #expect(inspectedManual.panes.first?.executionMode == "auto")
         let stoppedManual = await manualRestarter.stopAgyPanes(inspectedManual.panes, allowInterruptWorking: true)
         #expect(stoppedManual.restartedPanes.first?.executionMode == nil)
+        #expect(stoppedManual.restartedPanes.first?.modeExplicitlyManual == true)
     }
 
     @Test("Missing child conversation DB does not block restarting the root pane")

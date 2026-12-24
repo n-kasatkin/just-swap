@@ -603,6 +603,7 @@ struct AntigravitySwitchCoordinatorTests {
             paneID: "p1", conversationID: "original", cwd: "/tmp/work", status: "idle",
             executionMode: "auto", extraArgs: ["--add-dir", "/tmp/work"], workspaceID: "w1", tabLabel: "Work"
         )
+        pane.modeExplicitlyManual = false
         await h.herdr.setInspection(.init(available: true, panes: [pane]))
         await h.herdr.setFailNextResume(true)
         await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
@@ -868,7 +869,7 @@ struct AntigravitySwitchCoordinatorTests {
         defer { h.cleanup() }
         h.cli.setPIDs([1001])
         await h.herdr.setInspection(.init(available: true, panes: [
-            .init(paneID: "w1:p1", conversationID: "conv-123", pid: 1001, status: "running")
+            .init(paneID: "w1:p1", conversationID: "conv-123", pid: 1001, status: "running", executionMode: "auto")
         ]))
         let unverifiedOutcome = await h.coordinator.requestSwitch(toSlot: 2, source: .automatic(trigger: "proactive"))
         if case .switched(let res) = unverifiedOutcome {
@@ -984,7 +985,8 @@ struct AntigravitySwitchCoordinatorTests {
                 conversationID: "conv-1",
                 pid: 4004,
                 status: "idle",
-                accountEmail: "a@ex.com"
+                accountEmail: "a@ex.com",
+                executionMode: "auto"
             )
         ]))
         await h.herdr.setPostResumeEmail(nil)
@@ -1569,6 +1571,24 @@ struct AntigravitySwitchCoordinatorTests {
         h.clock.withLock { $0.addTimeInterval(30) }
         await h.coordinator.refreshSessionState()
         #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test func manualReviewWithSettingsFileStaysOpenWhileOthersSwitch() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        var kept = AntigravityHerdrPane(paneID: "p1", conversationID: "kept", status: "idle",
+                                        extraArgs: ["--settings", "own.json"])
+        kept.modeExplicitlyManual = true
+        let moved = AntigravityHerdrPane(paneID: "p2", conversationID: "moved", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [kept, moved]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        guard case .switched(let result) = await h.coordinator.requestSwitch(toSlot: 2, source: .manual) else {
+            Issue.record("The switch did not go through")
+            return
+        }
+        #expect(result.warnings.contains { $0.contains("p1") })
+        #expect(await h.herdr.recordedStopCalls().map(\.paneIDs) == [["p2"]])
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
     }
 
     @Test func heldSessionsRefuseASwitchUntilTheirHolderDies() async throws {

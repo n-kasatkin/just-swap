@@ -352,7 +352,12 @@ public actor AntigravitySwitchCoordinator {
                 timers = journal.timers ?? []
                 adoptedThrough = journal.adoptedThrough ?? [:]
                 leftBehind = journal.leftBehind ?? []
-                failedResumeByPaneID = journal.sessions
+                // An entry without `modeExplicitlyManual` may name a mode no screen showed.
+                failedResumeByPaneID = journal.sessions.mapValues { entry in
+                    var entry = entry
+                    if entry.pane.modeExplicitlyManual == nil { entry.pane.executionMode = nil }
+                    return entry
+                }
                 needsJournalLoad = false
                 journalError = nil
                 checkpoint()
@@ -743,8 +748,14 @@ public actor AntigravitySwitchCoordinator {
         let pids = cli.runningAgyPIDs()
         let unmanaged = Self.unmanagedPIDs(runningPIDs: pids, herdrPanes: inspection.panes)
         var candidates: [AntigravityHerdrPane] = []
-        for (id, failure) in failedResumeByPaneID where paneID == nil || id == paneID {
+        for (id, var failure) in failedResumeByPaneID where paneID == nil || id == paneID {
             let waiting = failure.waitForExitUntil.map { now() < $0 } ?? false
+            if let visible = inspection.panes.first(where: { $0.conversationID == failure.pane.conversationID }) {
+                // Once closed, it comes back in the mode it has now.
+                failure.pane.executionMode = visible.executionMode
+                failure.pane.modeExplicitlyManual = visible.modeExplicitlyManual
+                failedResumeByPaneID[id] = failure
+            }
             let pane = failure.pane
             if let visible = inspection.panes.first(where: { $0.conversationID == pane.conversationID }) {
                 if reportsAnotherAccount(visible, expected: failure.targetEmail) {
@@ -1074,6 +1085,10 @@ public actor AntigravitySwitchCoordinator {
                 leave(pane, ". Restart it to use the new account.")
                 continue
             }
+            guard AntigravityHerdrRestarter.statingMode(pane) != nil else {
+                leave(pane, ". \(AntigravityHerdrRestarter.settingsFile(pane))")
+                continue
+            }
             let work = await herdrRestarter.backgroundWork(in: pane)
             if let reason = work.blockReason {
                 leave(pane, ". \(reason)")
@@ -1281,7 +1296,7 @@ public actor AntigravitySwitchCoordinator {
         }
         let interrupted = failedResumeByPaneID
         checkpoint()
-        var combinedWarnings = switchResult.warnings + warnings
+        var combinedWarnings = switchResult.warnings + warnings + stopped.compactMap(\.modeWarning)
         var fullyVerified = warnings.isEmpty
         var restartedCount = 0
         var failedPaneIDs: [String] = []

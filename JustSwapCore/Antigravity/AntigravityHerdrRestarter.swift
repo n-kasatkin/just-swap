@@ -108,6 +108,18 @@ public struct AntigravityHerdrPane: Sendable, Equatable, Codable {
         conversationID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    /// Set when the session comes back in manual review because its screen showed no mode.
+    var modeWarning: String? {
+        guard executionMode == nil, modeExplicitlyManual != true else { return nil }
+        return "Herdr pane \(paneID) shows no clear mode, so its session comes back in manual review"
+    }
+
+    /// The latest look decides, also one that finds no mode.
+    mutating func setMode(_ mode: String?, found: Bool) {
+        executionMode = mode
+        modeExplicitlyManual = found && mode == nil
+    }
+
     /// Non-nil when this pane cannot be safely resumed automatically.
     public var blockReason: String? {
         if hasPendingInput {
@@ -349,13 +361,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                 return AntigravityHerdrInspection(error: "Invalid Herdr agent list")
             }
             for idx in panes.indices {
-                var snapshotModeFound = false
                 if let snapshot = await readPaneSnapshotDetails(paneID: panes[idx].paneID, using: herdr) {
-                    if snapshot.modeFound {
-                        panes[idx].executionMode = snapshot.mode
-                        panes[idx].modeExplicitlyManual = (snapshot.mode == nil)
-                        snapshotModeFound = true
-                    }
+                    panes[idx].setMode(snapshot.mode, found: snapshot.modeFound)
                     if snapshot.approvalPending {
                         panes[idx].hasPendingInput = true
                     }
@@ -371,9 +378,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     panes[idx].extraArgs = process.flags
                     panes[idx].pid = process.pid
                     panes[idx].conversationID = process.conversationID
-                    if !snapshotModeFound, let mode = process.executionMode {
-                        panes[idx].executionMode = mode
-                    }
                 }
             }
             resolveParentConversations(in: &panes)
@@ -455,7 +459,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             restartedPanes: launched.restartedPanes,
             failedPanes: stopped.failedPanes + launched.failedPanes,
             blockedPanes: stopped.blockedPanes + launched.blockedPanes,
-            warnings: stopped.warnings + launched.warnings
+            warnings: stopped.warnings + stopped.restartedPanes.compactMap(\.modeWarning) + launched.warnings
         )
     }
 
@@ -547,13 +551,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             let snapshot = await readPaneSnapshotDetails(
                 paneID: candidate.paneID, using: herdr, requireText: shouldEscalate != nil
             )
+            candidate.setMode(snapshot?.mode, found: snapshot?.modeFound == true)
             if snapshot == nil && (shouldEscalate != nil || !allowInterruptWorking) {
                 let reason = "Cannot verify idle conversation in Herdr pane \(pane.paneID)"
                 blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
                 warnings.append(reason)
                 continue
             }
-            var snapshotModeFound = false
             if let snapshot {
                 candidate.isQuotaBlocked = allowInterruptWorking
                     && snapshot.quotaBlocked
@@ -569,11 +573,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                     blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
                     warnings.append(reason)
                     continue
-                }
-                if snapshot.modeFound {
-                    candidate.executionMode = snapshot.mode
-                    candidate.modeExplicitlyManual = (snapshot.mode == nil)
-                    snapshotModeFound = true
                 }
                 if let shortName = snapshot.accountShortName {
                     candidate.accountShortName = shortName
@@ -610,8 +609,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if !process.flags.isEmpty {
                 candidate.extraArgs = process.flags
             }
-            if !snapshotModeFound, candidate.executionMode == nil, candidate.modeExplicitlyManual != true, let mode = process.executionMode {
-                candidate.executionMode = mode
+            guard Self.statingMode(candidate) != nil else {
+                let reason = Self.settingsFile(candidate)
+                blocked.append(AntigravityHerdrPaneFailure(pane: candidate, reason: reason))
+                warnings.append(reason)
+                continue
             }
             candidates.append(candidate)
         }
@@ -639,12 +641,13 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         }
 
         // Inspect the foreground process last. An earlier pane's checks may have taken
-        // long enough for the user to reopen this same conversation in a new process.
+        // long enough for the user to reopen this same conversation in a new process
+        // or to change its mode.
         func stillOriginal(_ pane: AntigravityHerdrPane) async -> AntigravityHerdrPane? {
             if let shouldEscalate, !(await shouldEscalate()) { return nil }
             guard !Task.isCancelled, let pid = pane.pid,
                   let current = await listAgyPanes(using: herdr),
-                  let live = current.first(where: { $0.paneID == pane.paneID }),
+                  var live = current.first(where: { $0.paneID == pane.paneID }),
                   live.conversationID == pane.conversationID,
                   live.pid == nil || live.pid == pid,
                   let snap = await readPaneSnapshotDetails(paneID: pane.paneID, using: herdr, requireText: shouldEscalate != nil),
@@ -655,6 +658,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
                       allowQuotaBlocked: pane.isQuotaBlocked
                   ),
                   await readPaneProcess(pane, using: herdr)?.pid == pid, !Task.isCancelled else { return nil }
+            live.setMode(snap.mode, found: snap.modeFound)
             if let identity = identities[pane.paneID] {
                 return processIdentity(pid) == identity ? live : nil
             }
@@ -679,7 +683,16 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             if !live.isVerifiedIdle {
                 pane.status = live.status
             }
-            eligible.append(pane)
+            pane.executionMode = live.executionMode
+            pane.modeExplicitlyManual = live.modeExplicitlyManual
+            guard let stated = Self.statingMode(pane) else {
+                let reason = Self.settingsFile(pane)
+                blocked.append(AntigravityHerdrPaneFailure(pane: pane, reason: reason))
+                warnings.append(reason)
+                if requireAll { break }
+                continue
+            }
+            eligible.append(stated)
             _ = try? await commandRunner(herdr, ["pane", "send-keys", pane.paneID, "ctrl+c"], commandTimeout)
         }
         guard !eligible.isEmpty else { return AntigravityHerdrRestartResult(blockedPanes: blocked, warnings: warnings) }
@@ -828,11 +841,16 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         var failed: [AntigravityHerdrPaneFailure] = []
         var blocked: [AntigravityHerdrPaneFailure] = []
         var warnings: [String] = []
-        for var pane in panes {
+        for original in panes {
+            guard var pane = Self.statingMode(original) else {
+                let reason = Self.settingsFile(original)
+                blocked.append(AntigravityHerdrPaneFailure(pane: original, reason: reason))
+                warnings.append(reason)
+                continue
+            }
             guard let args = Self.resumeArguments(
                 conversationID: pane.conversationID,
                 executionMode: pane.executionMode,
-                manualReview: pane.modeExplicitlyManual == true,
                 extraArgs: pane.extraArgs,
                 flag: flag
             ) else {
@@ -1021,7 +1039,8 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     ) async -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool, quotaBlocked: Bool)? {
         guard let result = try? await commandRunner(
             herdr,
-            ["pane", "read", "--source", "visible", "--lines", "10", paneID],
+            // The pane's bottom rows, also while the user has scrolled it up.
+            ["pane", "read", "--source", "detection", paneID],
             commandTimeout
         ), result.status == 0 else {
             return nil
@@ -1075,6 +1094,63 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         return text
     }
 
+    /// agy's own text in its empty input line, by the mode it names. After a turn agy hides it until
+    /// the mode changes. The one for Best-of-N counts as no mode.
+    private static let inputLineModes = [
+        "auto mode:": "auto", "accept-edits mode:": "accept-edits", "plan mode:": "plan",
+    ]
+
+    private static func inputLineMode(_ line: String) -> String? {
+        let line = line.lowercased()
+        guard line.hasPrefix(">"), line.hasSuffix("(shift+tab to cycle)") else { return nil }
+        let text = line.dropFirst().drop(while: \.isWhitespace)
+        return inputLineModes.first { text.hasPrefix($0.key) }?.value
+    }
+
+    /// A line across the pane that agy draws from the first column; the conversation's lines are
+    /// indented. The one under the prompt box may hold the context's use.
+    private static func isRule(_ line: String) -> Bool {
+        line.wholeMatch(of: /[─━═]{10,}( ctx \d{1,3}% [─━═]{2})?/) != nil
+    }
+
+    /// The row of keys that ends a menu or a dialog.
+    private static func isKeyRow(_ line: String) -> Bool {
+        let line = line.lowercased()
+        return line.contains("↑/↓ navigate") || line.contains(" · esc ")
+    }
+
+    /// Where agy itself writes, whatever the conversation shows above: the input line in its prompt
+    /// box, and the status lines under everything it draws at the bottom. Without a box they stand
+    /// under the row of keys of the dialog in its place.
+    private static func ownPlaces(_ lines: [String]) -> (input: String?, status: ArraySlice<String>) {
+        let rules = lines.indices.filter { isRule(lines[$0]) }
+        let keys = lines.lastIndex(where: isKeyRow) ?? -1
+        let box = rules.last { bottom in
+            bottom >= 2 && lines[bottom - 1].hasPrefix(">") && isRule(lines[bottom - 2])
+                && lines[bottom - 2].count == lines[bottom].count
+        }
+        let last = rules.last ?? -1
+        guard box != nil || keys > last else { return (nil, []) }
+        return (box.map { lines[$0 - 1] }, lines[(max(keys, last) + 1)...])
+    }
+
+    private static let modeBadges = [
+        ("auto mode", "auto"), ("accept edits", "accept-edits"), ("bypass!", "bypass"),
+        ("manual review", manualReview), ("plan mode", "plan"), ("plan", "plan"),
+    ]
+    private static let manualReview = "manual review"
+
+    /// The mode a status line names, its first one.
+    private static func badgeMode(_ line: String) -> String? {
+        for segment in line.components(separatedBy: "·") {
+            let cleaned = String(segment.drop(while: { !$0.isLetter && !$0.isNumber }))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if let badge = modeBadges.first(where: { matchesModeBadge(cleaned, token: $0.0) }) { return badge.1 }
+        }
+        return nil
+    }
+
     private static func matchesModeBadge(_ cleaned: String, token: String) -> Bool {
         if cleaned == token { return true }
         guard cleaned.hasPrefix(token) else { return false }
@@ -1085,9 +1161,10 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             || suffix.hasPrefix(" (")
     }
 
-    /// Parses the bottom 6 non-empty visible lines of `herdr pane read --source visible --lines 10 <paneID>`
-    /// to detect execution mode (`auto`, `accept-edits`, `plan`, `bypass`, or explicit `manual review` with
-    /// `mode = nil, modeFound = true`), statusline account short name, and any `[Approval required]` prompt.
+    /// Parses the screen `herdr pane read --source detection <paneID>` returns: the execution mode
+    /// (`auto`, `accept-edits`, `plan`, `bypass`, or manual review as `mode = nil, modeFound = true`)
+    /// and the status line's account short name from agy's own places alone, and any
+    /// `[Approval required]` prompt in the bottom 6 non-empty lines.
     public static func parsePaneStatusSnapshot(
         _ text: String
     ) -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool) {
@@ -1098,88 +1175,40 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     static func parsePaneSnapshotDetails(
         _ text: String
     ) -> (mode: String?, modeFound: Bool, accountShortName: String?, approvalPending: Bool, quotaBlocked: Bool) {
-        let plain = stripANSI(unwrapPaneReadText(text))
-        let nonEmptyLines = plain
+        let lines = stripANSI(unwrapPaneReadText(text))
             .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { String($0.reversed().drop(while: \.isWhitespace).reversed()) }
             .filter { !$0.isEmpty }
 
         var approvalPending = false
         var quotaBlocked = false
-        var detectedMode: String?
-        var foundMode = false
-        var accountShortName: String?
-
-        for trimmed in nonEmptyLines.suffix(6).reversed() {
-            let lower = trimmed.lowercased()
+        for line in lines.suffix(6) {
+            let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
             if lower.contains("[approval required]")
                 || lower.contains("⚠ approval required")
                 || lower.range(of: #"^[›▸>\d.\s•●-]*yes, grant permission\b"#, options: .regularExpression) != nil {
                 approvalPending = true
             }
-            if !quotaBlocked && Self.isQuotaMenuLine(lower) {
-                quotaBlocked = true
-            }
-
-            let hasDot = trimmed.contains("·")
-            let segments = hasDot
-                ? trimmed.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                : [trimmed]
-
-            if !foundMode {
-                for segment in segments {
-                    let cleaned = String(segment.drop(while: { !$0.isLetter && !$0.isNumber }))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .lowercased()
-                    if cleaned.isEmpty { continue }
-
-                    if matchesModeBadge(cleaned, token: "auto mode") {
-                        detectedMode = "auto"
-                        foundMode = true
-                        break
-                    }
-                    if matchesModeBadge(cleaned, token: "accept edits") {
-                        detectedMode = "accept-edits"
-                        foundMode = true
-                        break
-                    }
-                    if matchesModeBadge(cleaned, token: "bypass!") {
-                        detectedMode = "bypass"
-                        foundMode = true
-                        break
-                    }
-                    if matchesModeBadge(cleaned, token: "manual review") {
-                        detectedMode = nil
-                        foundMode = true
-                        break
-                    }
-                    if matchesModeBadge(cleaned, token: "plan")
-                        || matchesModeBadge(cleaned, token: "plan mode") {
-                        detectedMode = "plan"
-                        foundMode = true
-                        break
-                    }
-                }
-            }
-
-            if accountShortName == nil {
-                for segment in segments {
-                    let stripped = segment.drop(while: { $0.isWhitespace || "│┃║|▌▎█".contains($0) })
-                    guard stripped.lowercased().hasPrefix("account:") else { continue }
-                    let after = stripped.dropFirst("account:".count).drop(while: { $0.isWhitespace })
-                    let stopChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "(·|,)"))
-                    let name = String(after.prefix(while: { ch in
-                        ch.unicodeScalars.allSatisfy { !stopChars.contains($0) }
-                    }))
-                    if !name.isEmpty {
-                        accountShortName = name
-                        break
-                    }
-                }
-            }
+            if isQuotaMenuLine(lower) { quotaBlocked = true }
         }
 
-        return (mode: detectedMode, modeFound: foundMode, accountShortName: accountShortName, approvalPending: approvalPending, quotaBlocked: quotaBlocked)
+        let own = ownPlaces(lines)
+        // The status line comes from the user's own command and can lag behind agy: two that
+        // disagree count as no mode.
+        let modes = Set(own.status.compactMap(badgeMode) + [own.input.flatMap(inputLineMode)].compactMap { $0 })
+        let mode = modes.count == 1 ? modes.first : nil
+
+        var accountShortName: String?
+        for segment in own.status.reversed().flatMap({ $0.components(separatedBy: "·") }) where accountShortName == nil {
+            let stripped = segment.drop(while: { $0.isWhitespace || "│┃║|▌▎█".contains($0) })
+            guard stripped.lowercased().hasPrefix("account:") else { continue }
+            let name = stripped.dropFirst("account:".count).drop(while: \.isWhitespace)
+                .prefix { !$0.isWhitespace && !"(·|,)".contains($0) }
+            if !name.isEmpty { accountShortName = String(name) }
+        }
+
+        return (mode: mode == manualReview ? nil : mode, modeFound: mode != nil, accountShortName: accountShortName,
+                approvalPending: approvalPending, quotaBlocked: quotaBlocked)
     }
 
     private static let resourceExhaustedLineRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -1434,7 +1463,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
 
     private func readPaneProcess(
         _ pane: AntigravityHerdrPane, using herdr: URL
-    ) async -> (flags: [String], executionMode: String?, pid: Int32, conversationID: String?)? {
+    ) async -> (flags: [String], pid: Int32, conversationID: String?)? {
         guard let info = try? await commandRunner(
             herdr, ["pane", "process-info", "--pane", pane.paneID], commandTimeout
         ), info.status == 0, let process = Self.foregroundAgy(from: info.stdout, paneID: pane.paneID),
@@ -1444,7 +1473,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         let args = Self.processArguments(process)
         var id = pane.conversationID
         if id == nil { id = await activeConversationID(pid: pid) }
-        return (Self.extractPreservedFlags(fromArguments: args), Self.extractExecutionMode(fromArguments: args), pid, id)
+        return (Self.extractPreservedFlags(fromArguments: args), pid, id)
     }
 
     private static func isAgyBinaryName(_ raw: String?) -> Bool {
@@ -1502,43 +1531,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     private static let promptTextFlags: Set<String> = [
         "-p", "--print", "--prompt", "-i", "--prompt-interactive",
     ]
-
-    /// Extracts `--mode` or `--dangerously-skip-permissions` (`"bypass"`) from an argument vector
-    /// as a fallback when the pane footer is scrolled or wrapped.
-    static func extractExecutionMode(fromArguments args: [String]) -> String? {
-        var mode: String?
-        var i = 0
-        while i < args.count {
-            let token = args[i]
-            if token == "--" { break }
-            if token == "--dangerously-skip-permissions" {
-                mode = "bypass"
-            } else if token == "--mode" {
-                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
-                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if ["auto", "accept-edits", "plan"].contains(v) { mode = v }
-                    i += 2
-                    continue
-                }
-            } else if token.hasPrefix("--mode=") {
-                let v = String(token.dropFirst("--mode=".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if ["auto", "accept-edits", "plan"].contains(v) { mode = v }
-            } else if preservedValueFlags.contains(token) || token == "--add-dir" {
-                if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
-                    i += 2
-                    continue
-                }
-            } else if skippedValueFlags.contains(token) {
-                if i + 1 < args.count,
-                   (promptTextFlags.contains(token) || !args[i + 1].hasPrefix("-")) {
-                    i += 2
-                    continue
-                }
-            }
-            i += 1
-        }
-        return mode
-    }
 
     /// Extracts preserved `agy` session flags from a shell command line while ignoring
     /// flags already managed by resume (`--conversation`, `-r`, `--resume`, `--mode`,
@@ -1696,7 +1688,6 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     static func resumeArguments(
         conversationID: String?,
         executionMode: String? = nil,
-        manualReview: Bool = false,
         extraArgs: [String] = [],
         flag: String = "--conversation"
     ) -> [String]? {
@@ -1710,31 +1701,40 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         case "bypass":
             args.append("--dangerously-skip-permissions")
         default:
-            if manualReview {
-                return args + statingManualReview(extractPreservedFlags(fromArguments: extraArgs))
-            }
+            break
         }
         args += extractPreservedFlags(fromArguments: extraArgs)
         return args
     }
 
-    /// agy starts in Auto and its `--mode` has no value for manual review, so this session's
-    /// settings state it. A settings file the session was started with stays as it is.
-    private static func statingManualReview(_ flags: [String]) -> [String] {
-        var flags = flags
+    /// States the mode a session starts in once. A session whose screen showed manual review or no
+    /// mode starts in manual review: it never comes back with fewer checks than it had. agy starts in
+    /// Auto and its `--mode` has no value for manual review, so the settings the session starts with
+    /// state it; for another mode they name none beside `--mode`. Nil when manual review can't be
+    /// stated because the session was started with a settings file: its contents on the command line
+    /// would show to every process.
+    static func statingMode(_ pane: AntigravityHerdrPane) -> AntigravityHerdrPane? {
+        let mode: String? = pane.executionMode == nil ? "" : nil
+        var flags = extractPreservedFlags(fromArguments: pane.extraArgs)
         var settings: [String: Any] = [:]
         if let index = flags.firstIndex(of: "--settings") {
             guard let given = try? JSONSerialization.jsonObject(with: Data(flags[index + 1].utf8)) as? [String: Any] else {
-                return flags
+                return mode == nil ? pane : nil
             }
             settings = given
             flags.removeSubrange(index...(index + 1))
         }
-        settings["agentMode"] = ""
+        settings["agentMode"] = mode
         guard let json = try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys, .withoutEscapingSlashes]) else {
-            return flags
+            return nil
         }
-        return ["--settings", String(decoding: json, as: UTF8.self)] + flags
+        var stated = pane
+        stated.extraArgs = (settings.isEmpty ? [] : ["--settings", String(decoding: json, as: UTF8.self)]) + flags
+        return stated
+    }
+
+    static func settingsFile(_ pane: AntigravityHerdrPane) -> String {
+        "agy in Herdr pane \(pane.paneID) was started with a settings file and can't be restarted in manual review; restart it by hand"
     }
 
     private static func makeEnvironment(from environment: [String: String], homeDirectory: URL) -> [String: String] {

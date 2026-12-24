@@ -122,6 +122,7 @@ While Autoswitch is on, the app runs exactly one `cswap auto --json` child and r
 - The core talks to Anthropic (`api.anthropic.com`, `platform.claude.com`) for your own accounts: token refresh, profile and usage checks. Setup-token accounts are checked with a minimal Haiku request.
 - claude-swap checks PyPI for a newer release at most once a day, after a switch or a settings change. Turn it off with **updates.check** on the settings page.
 - The app itself sends nothing anywhere. It keeps its switch history in `~/Library/Application Support/just swap`.
+- A control socket in the same folder lets other programs on this Mac show and switch the Antigravity accounts. It is local, answers only programs of your own macOS user, and no e-mail, token or file path leaves through it.
 
 ## Built on claude-swap
 

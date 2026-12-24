@@ -27,11 +27,52 @@ public struct AntigravityCoordinatedSwitchResult: Sendable, Equatable {
     }
 }
 
+/// Why a change wasn't made, as a code that names no account.
+public enum AntigravityRefusal: String, Codable, Sendable {
+    case busy, recovering, noSuchAccount, noSignIn, needsVerification, sessionsChanged, sourceChanged
+    case tooOldAgy, invalid, unknownOp
+    /// Any other reason; just swap itself shows it.
+    case failed
+}
+
 public enum AntigravitySwitchOutcome: Sendable, Equatable {
     case switched(AntigravityCoordinatedSwitchResult)
     case supersededByManual
     case noChange(reason: String)
-    case failed(String)
+    case failed(String, refusal: AntigravityRefusal = .failed)
+
+    /// Nil when the chosen account is the active one.
+    public var refusal: AntigravityRefusal? {
+        switch self {
+        case .switched, .noChange(reason: "already-active"): return nil
+        case .supersededByManual, .noChange(reason: "commit-in-progress"), .noChange(reason: "pending-superseded"):
+            return .busy
+        case .noChange(reason: "recovery-in-progress"): return .recovering
+        case .noChange(reason: "source-changed"): return .sourceChanged
+        case .noChange: return .failed
+        case .failed(_, let refusal): return refusal
+        }
+    }
+}
+
+/// The last switch of the active account, the user's or just swap's own.
+public struct AntigravitySwitchProgress: Sendable, Equatable {
+    public var id: UUID
+    /// The control socket's client asked for it, under `id`.
+    public var fromSocket: Bool
+    public var toEmail: String
+    public var startedAt: Date
+    /// How many sessions it restarts now.
+    public var moving = 0
+    public var finished = false
+    public var refusal: AntigravityRefusal?
+}
+
+/// A line just swap typed into a session itself, known by its hash.
+public struct AntigravityTypedLine: Codable, Sendable, Equatable {
+    public var conversation: String
+    public var at: Date
+    public var sha256: String
 }
 
 // MARK: - Serialized Switch Coordinator
@@ -119,6 +160,7 @@ public actor AntigravitySwitchCoordinator {
         var committingFrom: Account?
         var timers: [RestoredTimer]?
         var adoptedThrough: [String: Int]?
+        var leftBehind: Set<String>?
     }
 
     private var committingFrom: Account?
@@ -156,9 +198,38 @@ public actor AntigravitySwitchCoordinator {
         let target: String
     }
 
+    private let sessionsLock: AntigravitySessionsLock
+    private static let sessionsHeld = "Another app is working with an agy session. Try again in a moment."
+
+    public private(set) var progress: AntigravitySwitchProgress?
+    public private(set) var typed: [AntigravityTypedLine]
+    private let typedURL: URL
+
+    /// Conversations just swap still has to bring back or continue.
+    public var recoveringConversations: [String] {
+        Set(failedResumeByPaneID.values.compactMap(\.pane.conversationID)).sorted()
+    }
+
+    /// Conversations whose timers just swap carries.
+    public var timedConversations: [String] {
+        let waiting = failedResumeByPaneID.values.filter { !($0.pane.schedules ?? []).isEmpty }
+        return Set(timers.map(\.root) + waiting.compactMap(\.pane.conversationID)).sorted()
+    }
+
     private static let sessionSync = AntigravitySwitchSource.automatic(trigger: "session-sync")
     private var retryAt: [Mismatch: Date] = [:]
-    public var sessionSyncDue: Bool { retryAt.values.contains { $0 <= now() } }
+    /// Conversations a switch left open on another account.
+    private var leftBehind: Set<String> = []
+
+    /// `leftBehindOnly` leaves alone the sessions no switch had to do with.
+    public func sessionSyncDue(leftBehindOnly: Bool) -> Bool { !dueSessions(leftBehindOnly: leftBehindOnly).isEmpty }
+
+    private func dueSessions(leftBehindOnly: Bool) -> Set<Mismatch> {
+        let followed = leftBehind.union(failedResumeByPaneID.values.compactMap(\.pane.conversationID))
+        return Set(retryAt.compactMap { session, date in
+            date <= now() && (!leftBehindOnly || followed.contains(session.conversationID)) ? session : nil
+        })
+    }
 
     private var pendingSwitch: AntigravityPendingSwitch?
     private var evaluationID: UUID?
@@ -178,10 +249,14 @@ public actor AntigravitySwitchCoordinator {
         exitGraceAttempts: Int = 10,
         verificationPollAttempts: Int = 25,
         exitGraceInterval: Duration = .milliseconds(200),
+        sessionsLock: AntigravitySessionsLock? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         onStateChange: (@Sendable (AntigravitySwitchCoordinatorState) async -> Void)? = nil
     ) {
         self.vault = vault
+        self.sessionsLock = sessionsLock ?? .init(url: vault.directory.appendingPathComponent("sessions.lock"))
+        self.typedURL = vault.directory.appendingPathComponent("typed-lines.json")
+        self.typed = (try? AntigravityAtomicIO.readJSON([AntigravityTypedLine].self, from: typedURL)) ?? []
         self.needsJournalLoad = FileManager.default.fileExists(atPath: vault.switchJournalURL.path)
         self.cli = cli
         self.herdrRestarter = herdrRestarter
@@ -226,9 +301,10 @@ public actor AntigravitySwitchCoordinator {
         // A session retry never changes credentials or retargets other recovery entries.
         let journal = Journal(intent: pendingSwitch?.source == Self.sessionSync ? nil : pendingSwitch,
                               sessions: failedResumeByPaneID, committingFrom: committingFrom,
-                              timers: timers, adoptedThrough: adoptedThrough)
+                              timers: timers, adoptedThrough: adoptedThrough, leftBehind: leftBehind)
         do {
-            if journal.intent == nil && journal.sessions.isEmpty && timers.isEmpty && adoptedThrough.isEmpty {
+            if journal.intent == nil && journal.sessions.isEmpty && timers.isEmpty && adoptedThrough.isEmpty
+                && leftBehind.isEmpty {
                 if savedJournal != nil && FileManager.default.fileExists(atPath: vault.switchJournalURL.path) {
                     try FileManager.default.removeItem(at: vault.switchJournalURL)
                 }
@@ -275,6 +351,7 @@ public actor AntigravitySwitchCoordinator {
                 pendingSwitch = nil
                 timers = journal.timers ?? []
                 adoptedThrough = journal.adoptedThrough ?? [:]
+                leftBehind = journal.leftBehind ?? []
                 failedResumeByPaneID = journal.sessions
                 needsJournalLoad = false
                 journalError = nil
@@ -323,6 +400,12 @@ public actor AntigravitySwitchCoordinator {
             }
         }
         retryAt = deadlines
+        if herdr.available, herdr.error == nil {
+            let away = snapshot.sessions.filter {
+                $0.managedByHerdr && $0.verifiedEmail?.lowercased() != snapshot.launchDefaultEmail?.lowercased()
+            }
+            leftBehind.formIntersection(away.compactMap(\.conversationID))
+        }
         await publish(snapshot)
         return snapshot
     }
@@ -341,7 +424,9 @@ public actor AntigravitySwitchCoordinator {
         try await vault.purgeAll()
         timers.removeAll()
         retryAt.removeAll()
+        leftBehind.removeAll()
         adoptedThrough.removeAll()
+        typed.removeAll()
         pendingSwitch = nil
         failedResumeByPaneID.removeAll()
         savedJournal = nil
@@ -356,10 +441,11 @@ public actor AntigravitySwitchCoordinator {
         toSlot targetSlot: Int,
         source: AntigravitySwitchSource,
         expectedEmail: String? = nil,
-        expectedSourceEmail: String? = nil
+        expectedSourceEmail: String? = nil,
+        requestID: UUID? = nil
     ) async -> AntigravitySwitchOutcome {
         guard !purging, !needsJournalLoad, journalError == nil else {
-            return .failed(journalError ?? "Waiting for Antigravity recovery")
+            return .failed(journalError ?? "Waiting for Antigravity recovery", refusal: .recovering)
         }
         if committingFrom != nil || (source.isAutomatic && hasDurableRecovery) { return .noChange(reason: "recovery-in-progress") }
         if isEvaluatingPending && source.isAutomatic { return .noChange(reason: "commit-in-progress") }
@@ -383,7 +469,7 @@ public actor AntigravitySwitchCoordinator {
         guard let target = await validateTarget(slot: targetSlot, source: source),
               expectedEmail == nil || target.email == expectedEmail else {
             _ = await refreshSessionState()
-            return .failed("Target slot \(targetSlot) is unavailable or missing credentials")
+            return .failed("Target slot \(targetSlot) is unavailable or missing credentials", refusal: .noSignIn)
         }
 
         if purging || epoch != cancellationEpoch || Task.isCancelled
@@ -404,26 +490,15 @@ public actor AntigravitySwitchCoordinator {
                   activeRecovery.values.allSatisfy({
                       $0.targetSlot == target.number && $0.targetEmail == target.email
                   }) else {
-                return .failed(lastPublishedState.actionRequiredMessage ?? "Finish recovering sessions before switching")
+                return .failed(lastPublishedState.actionRequiredMessage ?? "Finish recovering sessions before switching",
+                               refusal: .recovering)
             }
             isEvaluatingPending = true
             defer { isEvaluatingPending = false }
-            let inspection = await herdrRestarter.inspectAgyPanes()
-            guard inspection.available, inspection.error == nil, inspection.panes.isEmpty,
-                  cli.runningAgyPIDs().isEmpty, !Task.isCancelled else {
-                return .failed("Close agy sessions before restoring the recovery account")
-            }
-            do {
-                let result = try await vault.switchTo(slot: target.number, expectedEmail: target.email)
-                for id in failedResumeByPaneID.keys { failedResumeByPaneID[id]?.retry.next = nil }
-                let recovered = await recoverExitedPanes()
-                _ = await refreshSessionState()
-                return .switched(.init(switchResult: result, warnings: result.warnings + recovered.warnings,
-                                       fullyVerified: false, restartedCount: recovered.restartedCount,
-                                       failedPaneIDs: Array(failedResumeByPaneID.keys)))
-            } catch {
-                return .failed(error.localizedDescription)
-            }
+            let id = beginProgress(candidate, requestID: requestID)
+            let outcome = await restoreRecoveryAccount(target)
+            finishProgress(id, outcome)
+            return outcome
         }
         if committingFrom != nil || needsJournalLoad || journalError != nil {
             return .noChange(reason: "commit-in-progress")
@@ -434,7 +509,53 @@ public actor AntigravitySwitchCoordinator {
         if isEvaluatingPending && (source.isAutomatic || pendingSwitch?.source.isAutomatic != true) {
             return .noChange(reason: "commit-in-progress")
         }
-        return await performSwitch(candidate, initialPIDs: initialPIDs, expectedSourceEmail: expectedSourceEmail)
+        let id = beginProgress(candidate, requestID: requestID)
+        let outcome = await performSwitch(candidate, initialPIDs: initialPIDs, expectedSourceEmail: expectedSourceEmail)
+        finishProgress(id, outcome)
+        return outcome
+    }
+
+    /// What would refuse a manual pick right now.
+    public func refusal(toSwitchTo email: String) -> AntigravityRefusal? {
+        if purging || needsJournalLoad || journalError != nil { return .recovering }
+        let recovering = failedResumeByPaneID.values.filter { $0.awaitingPrompt != true }
+        if committingFrom != nil || (isEvaluatingPending
+            && (pendingSwitch?.source.isAutomatic != true || !recovering.isEmpty)) { return .busy }
+        return recovering.contains { $0.targetEmail != email } ? .recovering : nil
+    }
+
+    private func beginProgress(_ candidate: AntigravityPendingSwitch, requestID: UUID?) -> UUID {
+        let id = requestID ?? UUID()
+        progress = .init(id: id, fromSocket: requestID != nil, toEmail: candidate.targetEmail, startedAt: candidate.queuedAt)
+        return id
+    }
+
+    private func finishProgress(_ id: UUID, _ outcome: AntigravitySwitchOutcome) {
+        guard progress?.id == id else { return }
+        progress?.moving = 0
+        progress?.finished = true
+        progress?.refusal = outcome.refusal
+    }
+
+    private func restoreRecoveryAccount(_ target: AntigravityVault.StoredAccount) async -> AntigravitySwitchOutcome {
+        guard let held = await sessionsLock.acquire() else { return .failed(Self.sessionsHeld, refusal: .busy) }
+        defer { held.release() }
+        let inspection = await herdrRestarter.inspectAgyPanes()
+        guard inspection.available, inspection.error == nil, inspection.panes.isEmpty,
+              cli.runningAgyPIDs().isEmpty, !Task.isCancelled else {
+            return .failed("Close agy sessions before restoring the recovery account", refusal: .recovering)
+        }
+        do {
+            let result = try await vault.switchTo(slot: target.number, expectedEmail: target.email)
+            for id in failedResumeByPaneID.keys { failedResumeByPaneID[id]?.retry.next = nil }
+            let recovered = await recoverExitedPanes(sessionsHeld: true)
+            _ = await refreshSessionState()
+            return .switched(.init(switchResult: result, warnings: result.warnings + recovered.warnings,
+                                   fullyVerified: false, restartedCount: recovered.restartedCount,
+                                   failedPaneIDs: Array(failedResumeByPaneID.keys)))
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     private func performSwitch(
@@ -454,8 +575,18 @@ public actor AntigravitySwitchCoordinator {
             }
         }
         guard checkpoint() else { return .failed(journalError ?? "Cannot save switch request") }
-        let result = await evaluateAndCommitPending(candidate, initialPIDs: initialPIDs,
-                                                    expectedSourceEmail: expectedSourceEmail, retrying: retrying)
+        let held = await sessionsLock.acquire()
+        defer { held?.release() }
+        let result: AntigravitySwitchOutcome
+        if let held {
+            result = await evaluateAndCommitPending(
+                candidate, initialPIDs: held.waited ? Set(cli.runningAgyPIDs()) : initialPIDs,
+                expectedSourceEmail: expectedSourceEmail, retrying: retrying
+            )
+        } else {
+            result = candidate.source.isAutomatic
+                ? .noChange(reason: "commit-in-progress") : .failed(Self.sessionsHeld, refusal: .busy)
+        }
         if evaluationID == id, lastPublishedState.pendingSwitch != nil {
             pendingSwitch = nil
             _ = await refreshSessionState()
@@ -465,7 +596,9 @@ public actor AntigravitySwitchCoordinator {
 
     /// Reinspect the current default and live sessions. Never replay a previous account choice.
     @discardableResult
-    public func reconcileAndProcessPending(allowSessionSync: Bool = true) async -> AntigravitySwitchOutcome? {
+    public func reconcileAndProcessPending(
+        allowSessionSync: Bool = true, leftBehindOnly: Bool = false
+    ) async -> AntigravitySwitchOutcome? {
         guard !isEvaluatingPending else { return .noChange(reason: "commit-in-progress") }
         if needsJournalLoad {
             _ = await reconcileOnStartup()
@@ -478,7 +611,7 @@ public actor AntigravitySwitchCoordinator {
               epoch == automaticCancellationEpoch, state == lastPublishedState,
               pendingSwitch == nil, journalError == nil, let slot = state.launchDefaultSlot,
               let email = state.launchDefaultEmail else { return nil }
-        let due = Set(retryAt.compactMap { $0.value <= now() ? $0.key : nil })
+        let due = dueSessions(leftBehindOnly: leftBehindOnly)
         guard !due.isEmpty else { return nil }
         for key in due { retryAt[key] = now().addingTimeInterval(30) }
         let sync = AntigravityPendingSwitch(targetSlot: slot, targetEmail: email,
@@ -597,7 +730,11 @@ public actor AntigravitySwitchCoordinator {
     }
 
     /// Only a fresh, successful inspection can establish that a previous launch has exited.
-    private func recoverExitedPanes(only paneID: String? = nil) async -> AntigravityHerdrRestartResult {
+    /// It looks without the sessions' lock and takes it before the first key or start.
+    private func recoverExitedPanes(only paneID: String? = nil,
+                                    sessionsHeld: Bool = false) async -> AntigravityHerdrRestartResult {
+        var held: AntigravitySessionsLock.Held?
+        defer { held?.release() }
         defer { checkpoint() }
         let inspection = await herdrRestarter.inspectAgyPanes()
         guard inspection.available, inspection.error == nil else {
@@ -637,6 +774,8 @@ public actor AntigravitySwitchCoordinator {
                             failedResumeByPaneID[id]?.reason = "Waiting to switch accounts before continuing Herdr pane \(id)"
                         }
                     } else if visible.isVerifiedIdle, paneID != nil || (failure.retry.next ?? .distantPast) <= now() {
+                        if !sessionsHeld && held == nil { held = await sessionsLock.acquire() }
+                        guard sessionsHeld || held != nil else { return .init(warnings: [Self.sessionsHeld]) }
                         _ = await finishResume(visible, originalID: id)
                     } else if failure.waitForExitUntil != nil || (!visible.isVerifiedIdle && failure.awaitingPrompt != true) {
                         // An aborted stop left the pane working, blocked, or errored past the deadline;
@@ -694,6 +833,18 @@ public actor AntigravitySwitchCoordinator {
             return .init(warnings: mismatchedWarnings)
         }
         candidates = launchable
+        if !sessionsHeld {
+            if held == nil { held = await sessionsLock.acquire() }
+            guard held != nil else { return .init(warnings: [Self.sessionsHeld]) }
+            // Another app may have opened one of them before the lock was taken.
+            let fresh = await herdrRestarter.inspectAgyPanes()
+            let running = cli.runningAgyPIDs()
+            let outside = Self.unmanagedPIDs(runningPIDs: running, herdrPanes: fresh.panes)
+            candidates.removeAll {
+                failedResumeByPaneID[$0.paneID]?.canRelaunch(in: fresh, runningPIDs: running, unmanagedPIDs: outside) != true
+            }
+            guard !candidates.isEmpty else { return .init(warnings: mismatchedWarnings) }
+        }
 
         // A crash during launch must leave enough time for a new process to appear.
         for pane in candidates {
@@ -728,6 +879,8 @@ public actor AntigravitySwitchCoordinator {
         }
         isEvaluatingPending = true
         defer { isEvaluatingPending = false }
+        guard let held = await sessionsLock.acquire() else { return .init(warnings: [Self.sessionsHeld]) }
+        defer { held.release() }
 
         let vaultState = (try? await vault.loadState()) ?? AntigravityVault.VaultState()
         let settings = (try? await vault.loadSettings()) ?? .defaults
@@ -743,7 +896,7 @@ public actor AntigravitySwitchCoordinator {
         }
 
         if failedResumeByPaneID[paneID] != nil {
-            let result = await recoverExitedPanes(only: paneID)
+            let result = await recoverExitedPanes(only: paneID, sessionsHeld: true)
             _ = await refreshSessionState()
             return result
         }
@@ -857,7 +1010,7 @@ public actor AntigravitySwitchCoordinator {
         }
         guard let target = await validateTarget(slot: pending.targetSlot, source: pending.source, state: vaultState),
               target.email == pending.targetEmail else {
-            return .failed("Target account changed in slot \(pending.targetSlot)")
+            return .failed("Target account changed in slot \(pending.targetSlot)", refusal: .noSuchAccount)
         }
         let original = vaultState.accounts.first { $0.number == vaultState.activeAccountNumber }
         if let expectedSourceEmail, original?.email != expectedSourceEmail {
@@ -875,6 +1028,11 @@ public actor AntigravitySwitchCoordinator {
         guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
         var panes: [AntigravityHerdrPane] = []
         var warnings: [String] = []
+        var left: Set<String> = []
+        func leave(_ pane: AntigravityHerdrPane, _ reason: String) {
+            warnings.append("Left Herdr pane \(pane.paneID) open\(reason)")
+            if let conversation = pane.conversationID { left.insert(conversation) }
+        }
         let unmanaged = Self.unmanagedPIDs(runningPIDs: Array(initialPIDs), herdrPanes: herdr.panes)
         if !unmanaged.isEmpty {
             warnings.append("Left unmanaged agy terminals running. Restart them to use the new account.")
@@ -903,7 +1061,7 @@ public actor AntigravitySwitchCoordinator {
             if alreadyActive && !reportsAnotherAccount(pane, expected: target.email) { continue }
             if paneMatchesTargetAccount(pane, targetEmail: target.email, accounts: vaultState.accounts) { continue }
             guard canResume else {
-                warnings.append("Left Herdr pane \(pane.paneID) open because agy could not confirm conversation resume support.")
+                leave(pane, " because agy could not confirm conversation resume support.")
                 continue
             }
             let statusLower = pane.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -913,12 +1071,12 @@ public actor AntigravitySwitchCoordinator {
             guard herdr.available, herdr.error == nil, settings.restartHerdrSessions,
                   pane.hasExactConversationID, groups[pane.conversationID]?.count == 1,
                   canRestartStatus else {
-                warnings.append("Left Herdr pane \(pane.paneID) open. Restart it to use the new account.")
+                leave(pane, ". Restart it to use the new account.")
                 continue
             }
             let work = await herdrRestarter.backgroundWork(in: pane)
             if let reason = work.blockReason {
-                warnings.append("Left Herdr pane \(pane.paneID) open. \(reason)")
+                leave(pane, ". \(reason)")
                 continue
             }
             if !work.schedules.isEmpty { pane.schedules = work.schedules }
@@ -929,11 +1087,11 @@ public actor AntigravitySwitchCoordinator {
         if !retrying.isEmpty && panes.isEmpty { return .noChange(reason: "waiting-for-resumable-session") }
         if alreadyActive && panes.isEmpty && warnings.isEmpty { return .noChange(reason: "already-active") }
         guard initialPIDs == Set(cli.runningAgyPIDs()) else {
-            return .failed("agy processes changed during the switch. No session was interrupted.")
+            return .failed("agy processes changed during the switch. No session was interrupted.", refusal: .sessionsChanged)
         }
         return await commitSwitch(
             target: target, pending: pending, settings: settings, vaultState: vaultState,
-            herdrPanesToResume: panes, initialPIDs: initialPIDs, warnings: warnings
+            herdrPanesToResume: panes, left: left, initialPIDs: initialPIDs, warnings: warnings
         )
     }
 
@@ -953,6 +1111,7 @@ public actor AntigravitySwitchCoordinator {
         settings: AntigravitySettings,
         vaultState: AntigravityVault.VaultState,
         herdrPanesToResume: [AntigravityHerdrPane],
+        left: Set<String>,
         initialPIDs: Set<Int32>,
         warnings: [String]
     ) async -> AntigravitySwitchOutcome {
@@ -961,7 +1120,9 @@ public actor AntigravitySwitchCoordinator {
         let original = vaultState.accounts.first { $0.number == vaultState.activeAccountNumber }
         var stopped: [AntigravityHerdrPane] = []
         let source = original.map { Account(slot: $0.number, email: $0.email) }
-        func abort(_ reason: String, uncertain: [AntigravityHerdrPane] = []) async -> AntigravitySwitchOutcome {
+        if pending.source != Self.sessionSync { progress?.moving = herdrPanesToResume.count }
+        func abort(_ reason: String, uncertain: [AntigravityHerdrPane] = [],
+                   refusal: AntigravityRefusal = .failed) async -> AntigravitySwitchOutcome {
             guard evaluationID == owner else {
                 return .noChange(reason: "pending-superseded")
             }
@@ -978,13 +1139,13 @@ public actor AntigravitySwitchCoordinator {
             checkpoint()
             var warnings = [reason]
             if !failedResumeByPaneID.isEmpty {
-                let result = await recoverExitedPanes()
+                let result = await recoverExitedPanes(sessionsHeld: true)
                 warnings += result.warnings
             }
             let message = warnings.joined(separator: " · ")
             await vault.appendLog(level: "WARNING", message: message)
             _ = await refreshSessionState()
-            return .failed(message)
+            return .failed(message, refusal: refusal)
         }
 
         let switchingIDs = Set(herdrPanesToResume.map(\.paneID))
@@ -997,9 +1158,11 @@ public actor AntigravitySwitchCoordinator {
                 switchingPaneIDs: switchingIDs,
                 delayReason: nil
             ))
-            guard let source, await liveAccountMatches(slot: source.slot, email: source.email),
-                  initialPIDs == Set(cli.runningAgyPIDs()) else {
-                return await abort("Verify the active agy account before restarting Herdr sessions")
+            guard let source, await liveAccountMatches(slot: source.slot, email: source.email) else {
+                return await abort("Verify the active agy account before restarting Herdr sessions", refusal: .sourceChanged)
+            }
+            guard initialPIDs == Set(cli.runningAgyPIDs()) else {
+                return await abort("agy processes changed before the switch", refusal: .sessionsChanged)
             }
             guard pendingSwitch == pending else { return .noChange(reason: "pending-superseded") }
             let isQuotaSwitch = pending.source.trigger == "quota-exhausted" || pending.source.trigger == "at-limit"
@@ -1070,11 +1233,11 @@ public actor AntigravitySwitchCoordinator {
             if exitGraceInterval > .zero { try? await Task.sleep(for: exitGraceInterval) }
         }
         guard pendingSwitch == pending, Set(cli.runningAgyPIDs()).isSubset(of: allowedPIDs) else {
-            return await abort("Switch cancelled or agy sessions changed")
+            return await abort("Switch cancelled or agy sessions changed", refusal: .sessionsChanged)
         }
         guard (try? await vault.loadSettings()) == settings,
               pendingSwitch == pending, !Task.isCancelled, Set(cli.runningAgyPIDs()).isSubset(of: allowedPIDs) else {
-            return await abort("Switch cancelled because settings or sessions changed")
+            return await abort("Switch cancelled because settings or sessions changed", refusal: .sessionsChanged)
         }
 
         let switchResult: AntigravitySwitchResult
@@ -1104,8 +1267,11 @@ public actor AntigravitySwitchCoordinator {
             }
         }
 
+        // Before any session starts again: a session's start tells which account it took.
+        let switchedAt = now()
         committingFrom = nil
         pendingSwitch = nil
+        if pending.source != Self.sessionSync { leftBehind.formUnion(left) }
         for pane in stopped {
             failedResumeByPaneID[pane.paneID]?.targetSlot = target.number
             failedResumeByPaneID[pane.paneID]?.targetEmail = target.email
@@ -1163,7 +1329,7 @@ public actor AntigravitySwitchCoordinator {
         }
 
         let record = AntigravitySwitchRecord(
-            date: now(),
+            date: switchedAt,
             fromSlot: switchResult.fromSlot,
             fromEmail: switchResult.fromEmail,
             toSlot: switchResult.toSlot,
@@ -1255,7 +1421,7 @@ public actor AntigravitySwitchCoordinator {
             return journalError
         }
         do {
-            try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prompt)
+            try await typeLine(prompt, into: pane)
             let message = recovery.continueInterrupted
                 ? "Sent auto-continue to Herdr pane \(pane.paneID)"
                 : "Sent schedule restoration to Herdr pane \(pane.paneID)"
@@ -1271,6 +1437,15 @@ public actor AntigravitySwitchCoordinator {
         }
     }
 
+    /// Notes the line before it is typed, so a crash in between can't leave it unmarked.
+    private func typeLine(_ text: String, into pane: AntigravityHerdrPane) async throws {
+        let line = AntigravityTypedLine(conversation: pane.conversationID ?? "", at: now(),
+                                        sha256: AntigravityCredentialPayload.sha256Hex(text))
+        typed = Array((typed + [line]).suffix(100))
+        try? AntigravityAtomicIO.writeJSON(typed, to: typedURL)
+        try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: text)
+    }
+
     /// Deliver only in the original conversation, after resume finishes (including any Continue or schedule restoration prompt). A native replacement
     /// owns its future triggers, including when the user has already cancelled it.
     public func deliverDueTimers() async {
@@ -1284,12 +1459,22 @@ public actor AntigravitySwitchCoordinator {
         let inspection = await herdrRestarter.inspectAgyPanes()
         guard inspection.available, inspection.error == nil else { return }
 
-        for index in timers.indices where timers[index].due <= now() {
-            let timer = timers[index]
-            guard !failedResumeByPaneID.values.contains(where: { $0.pane.conversationID == timer.root }) else { continue }
+        func ready(_ timer: RestoredTimer, in inspection: AntigravityHerdrInspection) -> AntigravityHerdrPane? {
             let panes = inspection.panes.filter { $0.conversationID == timer.root }
             guard panes.count == 1, let pane = panes.first, pane.isVerifiedIdle,
-                  paneMatchesTargetAccount(pane, targetEmail: active.email, accounts: state.accounts),
+                  paneMatchesTargetAccount(pane, targetEmail: active.email, accounts: state.accounts) else { return nil }
+            return pane
+        }
+        var held: AntigravitySessionsLock.Held?
+        defer { held?.release() }
+        for index in timers.indices where timers[index].due <= now() {
+            let timer = timers[index]
+            guard !failedResumeByPaneID.values.contains(where: { $0.pane.conversationID == timer.root }),
+                  ready(timer, in: inspection) != nil else { continue }
+            if held == nil { held = await sessionsLock.acquire() }
+            guard held != nil else { return }
+            // Another app may have typed into the session before the lock was taken.
+            guard let pane = ready(timer, in: await herdrRestarter.inspectAgyPanes()),
                   let replaced = try? await herdrRestarter.hasReplacement(for: timer.schedule),
                   !Task.isCancelled else { continue }
             // Persist first. A transport timeout cannot tell us whether Herdr accepted the prompt.
@@ -1306,7 +1491,7 @@ public actor AntigravitySwitchCoordinator {
                 let destination = timer.schedule.conversationID
                 let prefix = destination == timer.root ? "Scheduled task" :
                     "Forward the following scheduled task to subagent \(destination) via send_message. Do not execute it in this conversation."
-                try await herdrRestarter.submitPrompt(paneID: pane.paneID, text: prefix + "\n" + timer.schedule.prompt)
+                try await typeLine(prefix + "\n" + timer.schedule.prompt, into: pane)
             } catch HerdrPromptError.blocked, HerdrPromptError.retryable, AntigravityError.cliNotFound, AntigravityError.cliLaunch {
                 timers = previous
                 timers.remove(at: index)
@@ -1341,7 +1526,8 @@ public actor AntigravitySwitchCoordinator {
             return nil
         }
         if source.isAutomatic {
-            if acct.disabled { return nil }
+            // A session moves to the account the user picked, held out of rotation or not.
+            if acct.disabled && source != Self.sessionSync { return nil }
             if let usageStore {
                 let entry = await usageStore.entry(for: acct.email)
                 if entry.quarantine != nil { return nil }

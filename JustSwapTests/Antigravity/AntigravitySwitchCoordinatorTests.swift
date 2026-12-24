@@ -344,16 +344,46 @@ private struct CoordinatorHarness {
         )
     }
 
+    /// Gives up the sessions' lock soon, so a test doesn't wait the app's 20 s.
     func freshCoordinator(herdr: MockHerdrRestarter? = nil) -> AntigravitySwitchCoordinator {
         AntigravitySwitchCoordinator(
             vault: vault, cli: cli, herdrRestarter: herdr ?? self.herdr,
-            exitGraceInterval: .zero, now: { [clock] in clock.withLock { $0 } }
+            exitGraceInterval: .zero, sessionsLock: .init(url: lockURL, timeout: .milliseconds(300)), now: { [clock] in clock.withLock { $0 } }
         )
     }
+
+    var lockURL: URL { dir.appendingPathComponent("sessions.lock") }
 
     func cleanup() {
         try? FileManager.default.removeItem(at: dir)
     }
+}
+
+/// Another process that works with the sessions.
+private final class SessionsHolder {
+    private let process = Process()
+    /// `waitUntilExit` needs the thread that started the process, which an async test may have left.
+    private let exited = DispatchSemaphore(value: 0)
+
+    init(_ url: URL) throws {
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = ["-MFcntl=:flock", "-e", """
+            $| = 1; open(my $f, '>>', $ARGV[0]) or die; flock($f, LOCK_SH) or die; print 'held'; sleep 60
+            """, url.path]
+        let out = Pipe()
+        process.standardOutput = out
+        process.terminationHandler = { [exited] _ in exited.signal() }
+        try process.run()
+        try #require(out.fileHandleForReading.readData(ofLength: 4) == Data("held".utf8))
+    }
+
+    func die() {
+        guard process.isRunning else { return }
+        kill(process.processIdentifier, SIGKILL)
+        exited.wait()
+    }
+
+    deinit { die() }
 }
 
 @Suite("Antigravity switch coordinator & policy migration")
@@ -1539,5 +1569,81 @@ struct AntigravitySwitchCoordinatorTests {
         h.clock.withLock { $0.addTimeInterval(30) }
         await h.coordinator.refreshSessionState()
         #expect(await h.herdr.recordedSubmittedPrompts().map(\.text) == ["Continue"])
+    }
+
+    @Test func heldSessionsRefuseASwitchUntilTheirHolderDies() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", pid: 42, status: "working")
+        h.cli.setPIDs([42])
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        let coordinator = h.freshCoordinator()
+
+        let holder = try SessionsHolder(h.lockURL)
+        #expect(await coordinator.requestSwitch(toSlot: 2, source: .manual).refusal == .busy)
+        #expect(await h.herdr.recordedStopCalls().isEmpty)
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "a@ex.com")
+
+        holder.die()
+        #expect(await coordinator.requestSwitch(toSlot: 2, source: .manual).refusal == nil)
+        #expect(try await h.vault.liveCredentialPayload()?.canonicalEmail == "b@ex.com")
+    }
+
+    @Test func heldSessionsAreNotRecovered() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setFailNextResume(true)
+        let coordinator = h.freshCoordinator()
+        await coordinator.requestSwitch(toSlot: 2, source: .manual)
+        await h.herdr.setFailNextResume(false)
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        h.clock.withLock { $0.addTimeInterval(30) }
+
+        let holder = try SessionsHolder(h.lockURL)
+        await coordinator.refreshSessionState()
+        #expect(await h.herdr.recordedLaunchedPanes().count == 1)
+        holder.die()
+        await coordinator.refreshSessionState()
+        #expect(await h.herdr.recordedLaunchedPanes().count == 2)
+    }
+
+    @Test func heldSessionsGetNoTimerLine() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "idle")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.herdr.setSchedules([
+            .init(conversationID: "work", step: 10, startedAt: h.clock.withLock { $0 }, cron: nil,
+                  durationSeconds: 10, remainingIterations: nil, prompt: "Check download")
+        ])
+        let coordinator = h.freshCoordinator()
+        await coordinator.requestSwitch(toSlot: 2, source: .manual)
+        h.clock.withLock { $0.addTimeInterval(11) }
+
+        let holder = try SessionsHolder(h.lockURL)
+        await coordinator.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().isEmpty)
+        holder.die()
+        await coordinator.deliverDueTimers()
+        #expect(await h.herdr.recordedSubmittedPrompts().count == 1)
+    }
+
+    @Test func typedLinesAreKeptAcrossRestart() async throws {
+        let h = try await CoordinatorHarness()
+        defer { h.cleanup() }
+        let pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "working")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        await h.coordinator.requestSwitch(toSlot: 2, source: .manual)
+
+        let typed = await h.freshCoordinator().typed
+        #expect(typed.map(\.conversation) == ["work"])
+        // `printf Continue | shasum -a 256`
+        #expect(typed.first?.sha256 == "31fbef162594de01bab0cd525c51f74de7bcb15063029fa1a54b2cf5944c80d8")
     }
 }

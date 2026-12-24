@@ -182,6 +182,8 @@ public protocol AntigravityHerdrRestarting: Sendable {
     func supportsExactResume() async -> Bool
     func backgroundWork(in pane: AntigravityHerdrPane) async -> AntigravityBackgroundWork
     func hasReplacement(for schedule: AntigravitySchedule) async throws -> Bool
+    /// The conversation open in an agy process and when that process started.
+    func session(pid: Int32) async -> (conversationID: String?, startedAt: Date?)
     func resumeAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane]) async -> AntigravityHerdrRestartResult
     func stopAgyPanes(_ panes: [AntigravityHerdrPane], allowInterruptWorking: Bool) async -> AntigravityHerdrRestartResult
@@ -197,6 +199,7 @@ public protocol AntigravityHerdrRestarting: Sendable {
 
 public extension AntigravityHerdrRestarting {
     func supportsExactResume() async -> Bool { true }
+    func session(pid: Int32) async -> (conversationID: String?, startedAt: Date?) { (nil, nil) }
 
     func stopAgyPanes(
         _ panes: [AntigravityHerdrPane],
@@ -829,6 +832,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             guard let args = Self.resumeArguments(
                 conversationID: pane.conversationID,
                 executionMode: pane.executionMode,
+                manualReview: pane.modeExplicitlyManual == true,
                 extraArgs: pane.extraArgs,
                 flag: flag
             ) else {
@@ -1003,6 +1007,11 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
             id = value
         }
         return id
+    }
+
+    public func session(pid: Int32) async -> (conversationID: String?, startedAt: Date?) {
+        guard case .running(_, let seconds, _) = processIdentity(pid) else { return (nil, nil) }
+        return (await activeConversationID(pid: pid), Date(timeIntervalSince1970: TimeInterval(seconds)))
     }
 
     private func readPaneSnapshotDetails(
@@ -1687,6 +1696,7 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
     static func resumeArguments(
         conversationID: String?,
         executionMode: String? = nil,
+        manualReview: Bool = false,
         extraArgs: [String] = [],
         flag: String = "--conversation"
     ) -> [String]? {
@@ -1700,10 +1710,31 @@ public struct AntigravityHerdrRestarter: AntigravityHerdrRestarting, Sendable {
         case "bypass":
             args.append("--dangerously-skip-permissions")
         default:
-            break
+            if manualReview {
+                return args + statingManualReview(extractPreservedFlags(fromArguments: extraArgs))
+            }
         }
         args += extractPreservedFlags(fromArguments: extraArgs)
         return args
+    }
+
+    /// agy starts in Auto and its `--mode` has no value for manual review, so this session's
+    /// settings state it. A settings file the session was started with stays as it is.
+    private static func statingManualReview(_ flags: [String]) -> [String] {
+        var flags = flags
+        var settings: [String: Any] = [:]
+        if let index = flags.firstIndex(of: "--settings") {
+            guard let given = try? JSONSerialization.jsonObject(with: Data(flags[index + 1].utf8)) as? [String: Any] else {
+                return flags
+            }
+            settings = given
+            flags.removeSubrange(index...(index + 1))
+        }
+        settings["agentMode"] = ""
+        guard let json = try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            return flags
+        }
+        return ["--settings", String(decoding: json, as: UTF8.self)] + flags
     }
 
     private static func makeEnvironment(from environment: [String: String], homeDirectory: URL) -> [String: String] {

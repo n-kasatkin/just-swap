@@ -39,9 +39,12 @@ public protocol AntigravityCLIProtocol: Sendable {
     func loginInteractive() async throws
     func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession
     func runningAgyPIDs() -> [Int32]
+    func version() async -> String?
 }
 
 public extension AntigravityCLIProtocol {
+    func version() async -> String? { nil }
+
     func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
         let usage = try await usageJSON()
         return (usage, nil)
@@ -462,6 +465,13 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
         let excluded = activeHelperPIDs
         activePIDsLock.unlock()
         return AntigravityProcessScanner.runningAgyPIDs(excludingPIDs: excluded)
+    }
+
+    public func version() async -> String? {
+        guard let exe = try? resolveExecutable(),
+              let result = try? await run(exe, ["--version"], timeout: 10), result.status == 0 else { return nil }
+        let text = String(decoding: result.stdout, as: UTF8.self)
+        return text.firstMatch(of: #/\d+\.\d+\.\d+/#).map { String($0.output) }
     }
 
     private func trackPID(_ pid: Int32) {

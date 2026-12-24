@@ -503,6 +503,31 @@ struct AntigravityHerdrRestarterTests {
         #expect(stuckResult.failedPanes[0].reason.contains("did not exit cleanly"))
     }
 
+    @Test("A manual review session starts with that mode stated, beside its own settings")
+    func statesManualReview() async throws {
+        let started = OSAllocatedUnfairLock(initialState: [[String]]())
+        let restarter = AntigravityHerdrRestarter(
+            environment: ["AGY_PATH": "/bin/echo"],
+            homeDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            binaryResolver: { URL(fileURLWithPath: "/opt/homebrew/opt/herdr/bin/herdr") },
+            commandRunner: { _, args, _ in
+                if args == ["--help"] { return agyHelp }
+                if args == ["agent", "list"] {
+                    return ProcessResult(status: 0, stdout: Data(#"{"result":{"agents":[]}}"#.utf8), stderr: Data())
+                }
+                started.withLock { $0.append(args) }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data())
+            },
+            sleepHandler: { _ in }
+        )
+        var pane = AntigravityHerdrPane(paneID: "w1:p1", conversationID: "c1",
+                                        extraArgs: ["--settings", #"{"verbosity":"low"}"#])
+        pane.modeExplicitlyManual = true
+        _ = await restarter.launchAgyPanes([pane])
+        #expect(started.withLock { $0 }.first?.suffix(3)
+            == ["--conversation=c1", "--settings", #"{"agentMode":"","verbosity":"low"}"#])
+    }
+
     @Test("Preserves flags and recreates a missing tab when resuming")
     func preservesExtraFlagsAndRecreatesMissingTab() async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

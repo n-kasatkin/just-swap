@@ -1291,7 +1291,9 @@ public actor AntigravityVault {
                 switchesURL,
                 cacheDirectoryURL,
                 autoswitchStateURL,
-            ] {
+            ] + ["control-salt", "control-changes.json", "control-changes.json.unreadable", "typed-lines.json"].map({
+                directory.appendingPathComponent($0)
+            }) {
                 try? fm.removeItem(at: item)
             }
         }

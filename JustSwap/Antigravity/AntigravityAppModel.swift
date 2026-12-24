@@ -55,6 +55,10 @@ final class AntigravityAppModel {
     @ObservationIgnored private var reloadQueued = false
     @ObservationIgnored private let noAutoswitch: Bool
     @ObservationIgnored private let previewWindow: Bool
+    @ObservationIgnored private var controlSocket: AntigravityControlSocket?
+    @ObservationIgnored private var controlSocketFailed = false
+    /// Opens the popover content in a window.
+    @ObservationIgnored var showWindow: (@MainActor () -> Void)?
 
     // Published state
     var accounts: [AntigravityAccount] = []
@@ -115,7 +119,10 @@ final class AntigravityAppModel {
             vault: vault,
             cli: cli,
             herdrRestarter: herdrRestarter,
-            usageStore: service.store
+            usageStore: service.store,
+            sessionsLock: AntigravitySessionsLock(
+                url: SupervisorLock.defaultDirectory.appendingPathComponent("sessions.lock")
+            )
         )
         self.coordinator = coordinator
         self.engine = AntigravityAutoSwitchEngine(
@@ -155,9 +162,11 @@ final class AntigravityAppModel {
             startCoordinatorSubscription()
             startupComplete = true
             applyAutoEnabled()
+            await openControlSocket()
         }
         schedule(every: 30, tolerance: 5) { model in
             await model.reload()
+            await model.openControlSocket()
         }
         schedule(every: 2, tolerance: 0.5) { model in
             guard model.startupComplete, !model.isReconcilingTick else { return }
@@ -165,11 +174,11 @@ final class AntigravityAppModel {
             defer { model.isReconcilingTick = false }
 
             let recovering = await model.coordinator.hasDurableRecovery
-            let syncDue = await model.coordinator.sessionSyncDue
+            let syncDue = await model.coordinator.sessionSyncDue(leftBehindOnly: !model.autoEnabled)
             if recovering || model.coordinatorState.pendingSwitch != nil
-                || (syncDue && model.autoEnabled && model.autoswitchAvailable) {
-                if let outcome = await model.engine.reconcilePendingSwitch() {
-                    if case .failed(let message) = outcome {
+                || (syncDue && model.autoswitchAvailable) {
+                if let outcome = await model.engine.reconcilePendingSwitch(allowSessionSync: model.autoswitchAvailable) {
+                    if case .failed(let message, _) = outcome {
                         model.actionError = message
                         model.postDeduplicatedNotification(
                             key: "recovery",
@@ -207,6 +216,8 @@ final class AntigravityAppModel {
 
     func shutdown() {
         startupComplete = false
+        controlSocket?.stop()
+        controlSocket = nil
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -227,6 +238,43 @@ final class AntigravityAppModel {
         autoStatus = .stopped
         let eng = engine
         Task { await eng.stop(cancelPending: false) }
+    }
+
+    /// Another app shows and switches the accounts through it. While another copy of just swap
+    /// answers there, the next try takes it once that copy has quit.
+    private func openControlSocket() async {
+        guard startupComplete, !previewWindow, controlSocket == nil else { return }
+        let control = AntigravityControl(
+            app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+            usageService: usageService, engine: engine, coordinator: coordinator,
+            host: AntigravityControlHost(
+                automaticSwitching: { @MainActor [weak self] in
+                    guard let self else { return false }
+                    return self.autoEnabled && self.autoswitchAvailable
+                },
+                setAutomaticSwitching: { @MainActor [weak self] on in
+                    if self?.autoEnabled != on { self?.autoEnabled = on }
+                },
+                show: { @MainActor [weak self] in self?.showAccounts() },
+                reload: { @MainActor [weak self] in await self?.reloadAll() }
+            )
+        )
+        do {
+            controlSocket = try AntigravityControlSocket { await control.answer($0) }
+            controlSocketFailed = false
+            await control.load()
+        } catch {
+            guard !controlSocketFailed else { return }
+            controlSocketFailed = true
+            await vault.appendLog(level: "WARNING", message: "Control socket not opened: \(error.localizedDescription)")
+        }
+    }
+
+    private func showAccounts() {
+        UserDefaults.standard.set(ActiveProvider.antigravity.rawValue, forKey: AppPrefs.selectedProvider)
+        open(nil)
+        tab = .accounts
+        showWindow?()
     }
 
     private func schedule(every interval: TimeInterval, tolerance: TimeInterval,
@@ -805,7 +853,7 @@ final class AntigravityAppModel {
             guard pending?.targetSlot == slot, pending?.targetEmail == expectedEmail else {
                 throw AntigravityError.ioFailed("Could not switch to slot \(slot). Try again when the current switch finishes.")
             }
-        case .failed(let message):
+        case .failed(let message, _):
             throw AntigravityError.ioFailed(message)
         }
     }

@@ -250,8 +250,10 @@ public actor AntigravityAutoSwitchEngine {
         }
     }
 
-    public func switchManually(toSlot slot: Int, expectedEmail: String?) async -> AntigravitySwitchOutcome {
-        let outcome = await coordinator.requestSwitch(toSlot: slot, source: .manual, expectedEmail: expectedEmail)
+    public func switchManually(toSlot slot: Int, expectedEmail: String?,
+                               requestID: UUID? = nil) async -> AntigravitySwitchOutcome {
+        let outcome = await coordinator.requestSwitch(toSlot: slot, source: .manual, expectedEmail: expectedEmail,
+                                                      requestID: requestID)
         switch outcome {
         case .switched, .noChange(reason: "already-active"):
             // A quota error from the previous account must not evict the new one.
@@ -262,12 +264,15 @@ public actor AntigravityAutoSwitchEngine {
         return outcome
     }
 
+    /// Finishes recoveries and moves sessions to the active account: with automatic switching off,
+    /// only those a switch left behind.
     @discardableResult
-    public func reconcilePendingSwitch() async -> AntigravitySwitchOutcome? {
+    public func reconcilePendingSwitch(allowSessionSync: Bool = true) async -> AntigravitySwitchOutcome? {
         guard !evaluationInFlight else { return nil }
         evaluationInFlight = true
         defer { evaluationInFlight = false }
-        return await coordinator.reconcileAndProcessPending(allowSessionSync: automaticEnabled)
+        return await coordinator.reconcileAndProcessPending(allowSessionSync: allowSessionSync,
+                                                            leftBehindOnly: !automaticEnabled)
     }
 
     private func canEvaluateAutomaticSwitch() async -> Bool {
@@ -524,7 +529,7 @@ public actor AntigravityAutoSwitchEngine {
                 reason: reason,
                 detail: nil
             ))
-        case .failed(let message):
+        case .failed(let message, _):
             deferSignal()
             if lastWatchdogErrorMessage != message {
                 lastWatchdogErrorMessage = message
@@ -1060,7 +1065,7 @@ public actor AntigravityAutoSwitchEngine {
                 reason: reason,
                 detail: nil
             )))
-        case .failed(let message):
+        case .failed(let message, _):
             emitted.append(await publish(.error(timestamp: now(), message: message)))
         }
 

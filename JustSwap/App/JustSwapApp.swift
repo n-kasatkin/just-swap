@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyProviderLaunchArgument()
         installTerminationSignals()
         model.start()
+        antigravity.showWindow = { [weak self] in self?.showReopenWindow() }
         antigravity.start()
         if model.options.previewWindow {
             showPreviewWindow()

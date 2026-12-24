@@ -702,4 +702,34 @@ struct AntigravityAutoSwitchTests {
         #expect(await h.engine.checkQuotaExhaustionWatchdog(now: h.clock.now()) == nil)
         #expect(h.cli.liveProbeCount() == 2)
     }
+
+    @Test func sessionASwitchLeftFollowsWithAutomaticSwitchingOff() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        try await h.vault.setDisabled(slot: 2, disabled: true)
+        await h.engine.stop()
+        var pane = AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "blocked",
+                                        hasPendingInput: true, accountEmail: "a@ex.com")
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        _ = await h.engine.switchManually(toSlot: 2, expectedEmail: nil)
+        pane.status = "idle"
+        pane.hasPendingInput = false
+        await h.herdr.setInspection(.init(available: true, panes: [pane]))
+        h.clock.advance(by: 31)
+        _ = await h.engine.reconcilePendingSwitch()
+        #expect(await h.herdr.inspectAgyPanes().panes.first?.accountEmail == "b@ex.com")
+    }
+
+    @Test func otherSessionsStayWithAutomaticSwitchingOff() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "p1", conversationID: "work", status: "working", accountEmail: "b@ex.com")
+        ]))
+        await h.engine.stop()
+        h.clock.advance(by: 31)
+        _ = await h.engine.reconcilePendingSwitch()
+        #expect(await h.herdr.recordedStopCalls().isEmpty)
+    }
 }

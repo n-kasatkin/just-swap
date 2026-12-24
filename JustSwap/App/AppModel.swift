@@ -66,8 +66,10 @@ final class AppModel {
     @ObservationIgnored private let notifier = Notifier()
     @ObservationIgnored private let eventStore = SwitchEventStore()
     @ObservationIgnored private var timers: [Timer] = []
-    @ObservationIgnored private var watched: [String: FileStamp] = [:]
-    @ObservationIgnored private var claudeLogin: ClaudeLogin?
+    @ObservationIgnored private var sources = ListSources(
+        accounts: SwapLog.directory.appendingPathComponent("sequence.json").path,
+        limits: SwapLog.directory.appendingPathComponent("cache/usage.json").path,
+        login: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json").path)
     @ObservationIgnored private var readLogs: [FileStamp?] = []
     @ObservationIgnored private var loadInFlight = false
     /// A reload asked for while another load ran: done once that one ends.
@@ -161,7 +163,9 @@ final class AppModel {
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let loadedAt = self.loadedAt, Date().timeIntervalSince(loadedAt) > 5 else { return }
+                guard let self, let loadedAt = self.loadedAt else { return }
+                self.reloadLog()
+                guard self.sources.coreIsBehind || Date().timeIntervalSince(loadedAt) > 5 else { return }
                 Task { await self.reload() }
             }
         }
@@ -209,6 +213,7 @@ final class AppModel {
         defer { loadInFlight = false }
         repeat {
             reloadQueued = false
+            sources.coreReads()
             do {
                 list = try await client.list(.noFetch)
                 listError = nil
@@ -230,6 +235,7 @@ final class AppModel {
         refreshError = nil
         do {
             list = try await client.list(.refresh(ignoringDisabled: ignoreDisabled))
+            sources.coreReadLimits()
             listError = nil
             refreshedAt = Date()
             loadedAt = refreshedAt
@@ -259,6 +265,7 @@ final class AppModel {
         guard let slot = await currentSlot(of: row) else { return }
         do {
             list = try await client.refreshSlot(slot)
+            sources.coreReadLimits()
             listError = nil
             loadedAt = Date()
             rowErrors[key] = nil
@@ -291,27 +298,17 @@ final class AppModel {
     }
 
     private func checkWatchedFiles() {
-        let claude = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json").path
-        let paths = [
-            SwapLog.directory.appendingPathComponent("sequence.json").path,
-            SwapLog.directory.appendingPathComponent("cache/usage.json").path,
-            claude,
-            SwapLog.logURL.path,
-        ]
-        var changed = false, logChanged = false
-        for path in paths {
-            guard let stamp = FileStamp(path), watched[path] != stamp else { continue }
-            let first = watched.updateValue(stamp, forKey: path) == nil
-            if path == claude {
-                // Claude Code rewrites this file all the time; the list shows only who is signed in.
-                guard let login = ClaudeLogin(contentsOf: path), login != claudeLogin else { continue }
-                claudeLogin = login
-            }
-            guard !first else { continue }
-            if path == SwapLog.logURL.path { logChanged = true } else { changed = true }
+        let shown = NSApp.showsContent
+        if shown { reloadLog() }
+        // A running load would overwrite newer limits; a change or refresh reads the list when it ends.
+        guard !loadInFlight, !refreshing, !listBusy, busyAccounts.isEmpty, probingAccounts.isEmpty else { return }
+        var updated = list
+        let askCore = sources.update(&updated, shown: shown)
+        if updated != list {
+            list = updated
+            loadedAt = Date()
         }
-        if logChanged { reloadLog() }
-        if changed { Task { await reload() } }
+        if askCore { Task { await reload() } }
     }
 
     // MARK: actions
@@ -526,7 +523,7 @@ final class AppModel {
         case .noSwitch(let n): lastNoSwitch = n
         case .switched(let s) where s.dryRun != true:
             eventStore.append(rawLine: line)
-            Task { await reload(); reloadLog() }
+            checkWatchedFiles()
         default: break
         }
         if let item = AutoLogItem(ev) {

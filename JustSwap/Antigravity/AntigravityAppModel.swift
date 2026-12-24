@@ -130,7 +130,8 @@ final class AntigravityAppModel {
             usageService: service,
             cli: cli,
             herdrRestarter: herdrRestarter,
-            coordinator: coordinator
+            coordinator: coordinator,
+            limitsShown: { @MainActor in NSApp.showsContent }
         )
         let opts = LaunchOptions.current
         self.noAutoswitch = opts.noAutoswitch
@@ -211,6 +212,17 @@ final class AntigravityAppModel {
         }
         schedule(every: 1, tolerance: 0.5) { model in
             model.checkWatchedFiles()
+        }
+        // At rest the limits are read less often; a window that opens gets the overdue ones at once.
+        _ = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.accounts.contains(where: {
+                    ($0.active || $0.isEnabled && $0.quarantine == nil) && ($0.nextAttemptAt ?? .distantPast) <= Date()
+                }) else { return }
+                Task { [engine = self.engine] in await engine.wake() }
+            }
         }
     }
 
@@ -341,7 +353,7 @@ final class AntigravityAppModel {
         case .poll(let ts, _, _, _, _, _, _, _):
             lastPollAt = ts
             autoStatus = .watching
-            Task { await reload() }
+            checkWatchedFiles()
         case .sleep(_, _, let until):
             nextPollAt = until
             autoStatus = .watching

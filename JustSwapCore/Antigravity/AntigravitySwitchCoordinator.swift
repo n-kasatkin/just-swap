@@ -630,11 +630,8 @@ public actor AntigravitySwitchCoordinator {
     /// Leaves a pending manual switch intact.
     public func cancelPendingAutomaticSwitch(reason: String = "Autoswitch disabled") async {
         automaticCancellationEpoch &+= 1
-        guard !purging, committingFrom == nil else { return }
-        guard let pending = pendingSwitch, pending.source.isAutomatic else {
-            _ = await refreshSessionState()
-            return
-        }
+        guard !purging, committingFrom == nil,
+              let pending = pendingSwitch, pending.source.isAutomatic else { return }
         pendingSwitch = nil
         checkpoint()
         await vault.appendLog(
@@ -1537,7 +1534,7 @@ public actor AntigravitySwitchCoordinator {
         guard let acct = vaultState.accounts.first(where: { $0.number == slot }) else {
             return nil
         }
-        guard await vault.hasBackup(slot: acct.number, email: acct.email) else {
+        guard await vault.hasBackup(slot: acct.number, email: acct.email, fresh: true) else {
             return nil
         }
         if source.isAutomatic {

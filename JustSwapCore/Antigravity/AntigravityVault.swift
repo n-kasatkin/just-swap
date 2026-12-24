@@ -290,6 +290,15 @@ public actor AntigravityVault {
     private var lockHeld = false
     private var lockWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastLoggedDrift: String?
+    private var seen: SeenItems?
+
+    /// What the Keychain held at `stamp`: whose sign-in is live and which backups exist, never a secret.
+    /// Only a good answer is kept, so any other is asked again.
+    private struct SeenItems {
+        var stamp: FileStamp
+        var live: (account: String, email: String)?
+        var backups: Set<String> = []
+    }
 
     public static var defaultDirectory: URL {
         SupervisorLock.defaultDirectory.appendingPathComponent("antigravity", isDirectory: true)
@@ -412,9 +421,22 @@ public actor AntigravityVault {
         return try AntigravityCredentialPayload.decode(raw: raw)
     }
 
-    public func hasBackup(slot: Int, email: String) async -> Bool {
+    /// `fresh` asks the Keychain even when its file is unchanged since the last answer.
+    public func hasBackup(slot: Int, email: String, fresh: Bool = false) async -> Bool {
         let backupAcct = AntigravityLiveSlot.backupAccount(slot: slot, email: email)
-        return (try? await keychain.exists(service: AntigravityLiveSlot.backupService, account: backupAcct)) ?? false
+        let stamp = keychain.stamp
+        if !fresh, let seen, seen.stamp == stamp, seen.backups.contains(backupAcct) { return true }
+        let exists = (try? await keychain.exists(service: AntigravityLiveSlot.backupService, account: backupAcct)) ?? false
+        if exists { remember(at: stamp) { $0.backups.insert(backupAcct) } }
+        return exists
+    }
+
+    /// `stamp` was taken before the read, so a change during it makes the answer outdated.
+    private func remember(at stamp: FileStamp?, _ note: (inout SeenItems) -> Void) {
+        guard let stamp else { return }
+        var items = seen.flatMap { $0.stamp == stamp ? $0 : nil } ?? SeenItems(stamp: stamp)
+        note(&items)
+        seen = items
     }
 
     /// Decodes a `go-keyring-base64:` or plain JSON backup string into raw UTF-8 JSON bytes
@@ -859,7 +881,8 @@ public actor AntigravityVault {
     /// Compares live Keychain `id_token_email` against `activeAccountNumber`.
     /// Never overwrites the active slot's backup on drift; when `reassert` is true,
     /// stashes any unknown foreign live credential and re-writes the active slot's backup.
-    public func checkAndGuardKeychainDrift(reassert: Bool = false) async throws -> AntigravityDriftCheckResult {
+    /// `fresh` asks the Keychain even when its file is unchanged since the last answer.
+    public func checkAndGuardKeychainDrift(reassert: Bool = false, fresh: Bool = false) async throws -> AntigravityDriftCheckResult {
         try await withFileLock {
             _ = try await recoverInterruptedProbeUnlocked()
             let state = try loadStateUnlocked()
@@ -869,17 +892,28 @@ public actor AntigravityVault {
                 return AntigravityDriftCheckResult(drifted: false)
             }
 
-            let rawLive = try await keychain.read(service: liveKeychainService, account: liveKeychainAccount)
-            let decodedLive = rawLive.flatMap { try? AntigravityCredentialPayload.decode(raw: $0) }
-            if let decodedLive, decodedLive.canonicalEmail == active.email.lowercased() {
+            func noDrift(_ email: String) -> AntigravityDriftCheckResult {
                 lastLoggedDrift = nil
                 return AntigravityDriftCheckResult(
                     drifted: false,
                     expectedSlot: active.number,
                     expectedEmail: active.email,
-                    actualEmail: decodedLive.email,
+                    actualEmail: email,
                     reasserted: false
                 )
+            }
+            let account = liveKeychainAccount
+            let stamp = keychain.stamp
+            if !fresh, let seen, seen.stamp == stamp, let live = seen.live,
+               live.account == account, live.email.lowercased() == active.email.lowercased() {
+                return noDrift(live.email)
+            }
+
+            let rawLive = try await keychain.read(service: liveKeychainService, account: account)
+            let decodedLive = rawLive.flatMap { try? AntigravityCredentialPayload.decode(raw: $0) }
+            if let decodedLive, decodedLive.canonicalEmail == active.email.lowercased() {
+                remember(at: stamp) { $0.live = (account, decodedLive.email) }
+                return noDrift(decodedLive.email)
             }
 
             // Drift detected!

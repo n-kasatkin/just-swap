@@ -39,10 +39,14 @@ public protocol AntigravityCLIProtocol: Sendable {
     func loginInteractive() async throws
     func startLoginNoBrowser() async throws -> AntigravityNoBrowserSession
     func runningAgyPIDs() -> [Int32]
+    /// Whether anything may spend the limits now: a session, or a prompt run without one (`agy -p`).
+    func isSpending() -> Bool
     func version() async -> String?
 }
 
 public extension AntigravityCLIProtocol {
+    func isSpending() -> Bool { !runningAgyPIDs().isEmpty }
+
     func version() async -> String? { nil }
 
     func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
@@ -57,8 +61,9 @@ public enum AntigravityProcessScanner {
     /// Returns PIDs of the user's running interactive `agy` sessions, excluding short-lived helper
     /// probes (`agy usage`, `agy login --status`, `agy --version`, `agy --help`) and any
     /// caller-excluded PIDs.
-    public static func runningAgyPIDs(excludingPIDs: Set<Int32> = []) -> [Int32] {
-        parsePSOutput(agyProcesses(), excludingPIDs: excludingPIDs)
+    /// `promptRuns` adds the runs of a single prompt (`agy -p`).
+    public static func runningAgyPIDs(excludingPIDs: Set<Int32> = [], promptRuns: Bool = false) -> [Int32] {
+        parsePSOutput(agyProcesses(), excludingPIDs: excludingPIDs, promptRuns: promptRuns)
     }
 
     /// The user's processes named `agy`, a line each as `ps -o pid=,comm=,args=` prints them.
@@ -98,7 +103,7 @@ public enum AntigravityProcessScanner {
         return lines.joined(separator: "\n")
     }
 
-    public static func parsePSOutput(_ output: String, excludingPIDs: Set<Int32> = []) -> [Int32] {
+    public static func parsePSOutput(_ output: String, excludingPIDs: Set<Int32> = [], promptRuns: Bool = false) -> [Int32] {
         let selfPID = getpid()
         var pids: [Int32] = []
         for rawLine in output.split(whereSeparator: \.isNewline) {
@@ -118,7 +123,7 @@ public enum AntigravityProcessScanner {
 
             // Ignore our own non-interactive probes and metadata queries.
             let subargs = Array(argTokens.dropFirst())
-            if isProbeOrMetadataInvocation(subargs) {
+            if isProbeOrMetadataInvocation(subargs, promptRuns: promptRuns) {
                 continue
             }
             pids.append(pid)
@@ -138,7 +143,7 @@ public enum AntigravityProcessScanner {
         "remote-control", "server", "update", "version",
     ]
 
-    private static func isProbeOrMetadataInvocation(_ subargs: [String]) -> Bool {
+    private static func isProbeOrMetadataInvocation(_ subargs: [String], promptRuns: Bool) -> Bool {
         var i = 0
         while i < subargs.count {
             let token = subargs[i]
@@ -151,7 +156,7 @@ public enum AntigravityProcessScanner {
             }
             if token == "-p" || token == "--print" || token == "--prompt"
                 || token.hasPrefix("-p=") || token.hasPrefix("--print=") || token.hasPrefix("--prompt=") {
-                return true
+                return !promptRuns
             }
             if token == "usage" {
                 return true
@@ -486,10 +491,13 @@ public final class AntigravityCLI: AntigravityCLIProtocol, @unchecked Sendable {
     }
 
     public func runningAgyPIDs() -> [Int32] {
-        activePIDsLock.lock()
-        let excluded = activeHelperPIDs
-        activePIDsLock.unlock()
-        return AntigravityProcessScanner.runningAgyPIDs(excludingPIDs: excluded)
+        AntigravityProcessScanner.runningAgyPIDs(excludingPIDs: activePIDsLock.withLock { activeHelperPIDs })
+    }
+
+    public func isSpending() -> Bool {
+        !AntigravityProcessScanner.runningAgyPIDs(
+            excludingPIDs: activePIDsLock.withLock { activeHelperPIDs }, promptRuns: true
+        ).isEmpty
     }
 
     public func version() async -> String? {

@@ -220,6 +220,8 @@ struct AntigravityParsingTests {
           121 /Users/x/.local/bin/agy agy --model -i usage
         """
         #expect(AntigravityProcessScanner.parsePSOutput(ps) == [101, 107, 112, 113, 114, 117, 118, 119, 120])
+        #expect(AntigravityProcessScanner.parsePSOutput(ps, promptRuns: true)
+            == [101, 104, 107, 111, 112, 113, 114, 116, 117, 118, 119, 120])
     }
 
     @Test func processScannerFindsARunningAgy() throws {

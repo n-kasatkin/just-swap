@@ -12,8 +12,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.5.0"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "1.5.1"
+    CURRENT_PROJECT_VERSION: "12"
     ARCHS: arm64
     # The project's team; pass DEVELOPMENT_TEAM=<your team id> to xcodebuild to use your own.
     DEVELOPMENT_TEAM: 3V43DGM2S6

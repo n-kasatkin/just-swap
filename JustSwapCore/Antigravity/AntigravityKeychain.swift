@@ -4,10 +4,16 @@ import Security
 // MARK: - Keychain Store Protocol & Slot Naming
 
 public protocol AntigravityKeychainStore: Sendable {
+    /// Changes with every change of an item; nil when that can't be told.
+    var stamp: FileStamp? { get }
     func read(service: String, account: String) async throws -> String?
     func write(service: String, account: String, value: String) async throws
     func delete(service: String, account: String) async throws
     func exists(service: String, account: String) async throws -> Bool
+}
+
+public extension AntigravityKeychainStore {
+    var stamp: FileStamp? { nil }
 }
 
 public enum AntigravityLiveSlot {
@@ -58,6 +64,8 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
     private static let duplicateRetryDelaysMs: [UInt64] = [50, 100, 200, 400]
 
     public let timeout: TimeInterval
+    /// `security` keeps the items in this file and rewrites it for every change.
+    private let file: String
     private let environment: [String: String]
     private let securityRunner: @Sendable ([String], String?) async throws -> ProcessResult
 
@@ -66,6 +74,7 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
         environment: [String: String] = CoreEnvironment.make()
     ) {
         self.timeout = timeout
+        self.file = Self.loginKeychain
         self.environment = environment
         self.securityRunner = { args, stdin in
             try await ProcessRunner.run(
@@ -80,13 +89,20 @@ public struct MacOSAntigravityKeychain: AntigravityKeychainStore, Sendable {
 
     init(
         timeout: TimeInterval = 5.0,
+        file: String = loginKeychain,
         environment: [String: String] = CoreEnvironment.make(),
         securityRunner: @escaping @Sendable ([String], String?) async throws -> ProcessResult
     ) {
         self.timeout = timeout
+        self.file = file
         self.environment = environment
         self.securityRunner = securityRunner
     }
+
+    static let loginKeychain = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Keychains/login.keychain-db").path
+
+    public var stamp: FileStamp? { FileStamp(file) }
 
     public func read(service: String, account: String) async throws -> String? {
         let result = try await runSecurity(

@@ -150,7 +150,11 @@ public actor AntigravityAutoSwitchEngine {
     public nonisolated let herdrRestarter: any AntigravityHerdrRestarting
     public nonisolated let coordinator: AntigravitySwitchCoordinator
     private let detectExhaustion: @Sendable (_ since: Date, _ now: Date) -> AntigravityQuotaExhaustionSignal?
+    /// Whether a window shows the limits.
+    private let limitsShown: @Sendable () async -> Bool
     private let now: @Sendable () -> Date
+    /// A switch starts only from readings at most this old.
+    private static let switchReadingAge: TimeInterval = 60
 
     private var state: PersistedState
     private var lastWatchdogEventDate: Date
@@ -177,6 +181,7 @@ public actor AntigravityAutoSwitchEngine {
         coordinator: AntigravitySwitchCoordinator? = nil,
         logWatchdog: AntigravityLogWatchdog = AntigravityLogWatchdog(),
         detectExhaustion: (@Sendable (_ since: Date, _ now: Date) -> AntigravityQuotaExhaustionSignal?)? = nil,
+        limitsShown: @escaping @Sendable () async -> Bool = { true },
         now: @escaping @Sendable () -> Date = { Date() },
         onEvent: (@Sendable (AntigravityAutoEvent) async -> Void)? = nil
     ) {
@@ -198,6 +203,7 @@ public actor AntigravityAutoSwitchEngine {
                 logWatchdog.detectRecentExhaustion(since: since, now: currentNow)
             }
         }
+        self.limitsShown = limitsShown
         self.now = now
         self.lastWatchdogEventDate = now()
         self.onEventHandler = onEvent
@@ -247,6 +253,7 @@ public actor AntigravityAutoSwitchEngine {
         wake()
         if cancelPending {
             await coordinator.cancelPendingAutomaticSwitch(reason: "Autoswitch disabled")
+            _ = await coordinator.refreshSessionState()
         }
     }
 
@@ -471,6 +478,17 @@ public actor AntigravityAutoSwitchEngine {
             }.first
         }
 
+        // The next look, two seconds later, decides again when the fresh reading rules the target out.
+        if let target = chosen, isOutdated(target.account, now: now()) {
+            guard let fresh = try? await usageService.refreshSlot(target.account.number, force: true),
+                  fresh.usageError == nil, let usage = fresh.usage,
+                  (AntigravitySwitchMath.rawHeadroom(for: usage, pool: pool) ?? 0) > 0,
+                  let binding = AntigravitySwitchMath.bindingBucket(
+                      for: usage, pool: pool, threshold: fresh.threshold ?? globalThreshold,
+                      weeklyThreshold: weeklyThreshold, scale: globalThreshold
+                  ), !binding.over || target.binding.over else { return nil }
+        }
+
         guard let target = chosen else {
             consumeSignal()
             let msg = "Quota exhaustion detected (\(signal.reason)), but no healthy alternative slot is available; leaving sessions untouched"
@@ -600,7 +618,14 @@ public actor AntigravityAutoSwitchEngine {
         return await evaluateTick(skipRefresh: skipRefresh).events
     }
 
-    private func evaluateTick(skipRefresh: Bool) async -> (events: [AntigravityAutoEvent], outcome: AntigravitySwitchOutcome?) {
+    private func isOutdated(_ account: AntigravityAccount, now: Date) -> Bool {
+        account.usageError == nil && account.usage.map { now.timeIntervalSince($0.fetchedAt) > Self.switchReadingAge } == true
+    }
+
+    /// `confirming`: a second look at the same tick, after the accounts of a chosen switch were read again.
+    private func evaluateTick(
+        skipRefresh: Bool, confirming: Bool = false
+    ) async -> (events: [AntigravityAutoEvent], outcome: AntigravitySwitchOutcome?) {
         guard await canEvaluateAutomaticSwitch() else { return ([], nil) }
         var emitted: [AntigravityAutoEvent] = []
 
@@ -636,16 +661,13 @@ public actor AntigravityAutoSwitchEngine {
         var roster: AntigravityRoster
         do {
             roster = try await usageService.listAccounts()
-            if !skipRefresh {
-                let sourceEmail = roster.activeAccount?.email
-                if let active = roster.activeAccount {
-                    _ = try? await usageService.refreshSlot(active.number, force: false)
+            if !skipRefresh && !confirming {
+                let atRest = await !limitsShown() && !cli.isSpending()
+                if await usageService.refreshDue(roster.accounts, atRest: atRest) {
+                    let sourceEmail = roster.activeAccount?.email
+                    roster = try await usageService.listAccounts()
+                    guard roster.activeAccount?.email == sourceEmail else { return (emitted, nil) }
                 }
-                for acct in roster.accounts where !acct.active && acct.isEnabled && acct.quarantine == nil {
-                    _ = try? await usageService.refreshSlot(acct.number, force: false)
-                }
-                roster = try await usageService.listAccounts()
-                guard roster.activeAccount?.email == sourceEmail else { return (emitted, nil) }
             }
         } catch {
             emitted.append(await publish(.error(timestamp: now(), message: error.localizedDescription)))
@@ -710,16 +732,18 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        emitted.append(await publish(.poll(
-            timestamp: tickNow,
-            activeSlot: active.number,
-            activeEmail: active.email,
-            headroomBySlot: headroomBySlot,
-            threshold: evaluatedActive.slotThreshold,
-            weeklyThreshold: weeklyThreshold,
-            pool: pool,
-            fetchErrors: fetchErrors
-        )))
+        if !confirming {
+            emitted.append(await publish(.poll(
+                timestamp: tickNow,
+                activeSlot: active.number,
+                activeEmail: active.email,
+                headroomBySlot: headroomBySlot,
+                threshold: evaluatedActive.slotThreshold,
+                weeklyThreshold: weeklyThreshold,
+                pool: pool,
+                fetchErrors: fetchErrors
+            )))
+        }
 
         // 3. Track active unhealthy ticks.
         let activeQuarantined = active.quarantine != nil
@@ -1037,6 +1061,16 @@ public actor AntigravityAutoSwitchEngine {
 
         guard Set(cli.runningAgyPIDs()) == initialPIDs, await canEvaluateAutomaticSwitch() else {
             return (emitted, nil)
+        }
+        if !skipRefresh {
+            let outdated = [active, target.account].filter { isOutdated($0, now: tickNow) }
+            if !outdated.isEmpty {
+                for account in outdated {
+                    _ = try? await usageService.refreshSlot(account.number, force: true)
+                }
+                let confirmed = await evaluateTick(skipRefresh: false, confirming: true)
+                return (emitted + confirmed.events, confirmed.outcome)
+            }
         }
         // 4 & 5. Route switch and any Herdr session resume through the serialized coordinator.
         let outcome = await coordinator.requestSwitch(

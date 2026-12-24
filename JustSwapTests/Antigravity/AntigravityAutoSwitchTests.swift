@@ -732,4 +732,73 @@ struct AntigravityAutoSwitchTests {
         _ = await h.engine.reconcilePendingSwitch()
         #expect(await h.herdr.recordedStopCalls().isEmpty)
     }
+
+    /// Two accounts whose limits no longer move, an engine with no window open, and ten quiet minutes.
+    private func restingHarness() async throws -> (TestHarness, AntigravityAutoSwitchEngine) {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        let now = h.clock.now()
+        let usage = makeUsage(gemini5hUsed: 20, geminiWeeklyUsed: 20, geminiWeeklyReset: nil, now: now.addingTimeInterval(7200))
+        h.cli.probeUsage = usage
+        for (email, pace) in [("a@ex.com", 300.0), ("b@ex.com", 600.0)] {
+            await h.store.recordSuccess(email: email, usage: AntigravityUsage(gemini: usage.gemini, fetchedAt: now),
+                                        nextPollAt: now.addingTimeInterval(pace), pollIntervalSeconds: pace, fingerprint: nil, now: now)
+        }
+        let engine = AntigravityAutoSwitchEngine(
+            vault: h.vault, usageService: h.usageService, cli: h.cli, herdrRestarter: h.herdr,
+            detectExhaustion: { _, _ in nil }, limitsShown: { false }, now: { h.clock.now() }
+        )
+        for _ in 0..<11 {
+            h.clock.advance(by: 60)
+            await engine.runTickOnce()
+        }
+        #expect(h.cli.liveProbeCount() == 0)
+        return (h, engine)
+    }
+
+    @Test func atRestEachAccountIsReadEveryHalfHour() async throws {
+        let (h, engine) = try await restingHarness()
+        defer { h.cleanup() }
+        for _ in 0..<54 {
+            h.clock.advance(by: 60)
+            await engine.runTickOnce()
+        }
+        #expect(h.cli.liveProbeCount() == 4)
+    }
+
+    @Test func aSessionEndsTheRest() async throws {
+        let (h, engine) = try await restingHarness()
+        defer { h.cleanup() }
+        h.cli.setRunningPIDs([42])
+        await engine.runTickOnce()
+        #expect(h.cli.liveProbeCount() == 2)
+    }
+
+    @Test func aSpentTargetIsFoundBeforeTheSwitch() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now())
+        await h.engine.runTickOnce()
+        #expect(h.cli.liveProbeCount() == 1)
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func theWatchdogFindsASpentTargetBeforeTheSwitch() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        let engine = AntigravityAutoSwitchEngine(
+            vault: h.vault, usageService: h.usageService, cli: h.cli, herdrRestarter: h.herdr,
+            detectExhaustion: { _, now in .init(logFile: "cli.log", reason: "429", detectedAt: now) },
+            now: { h.clock.now() }
+        )
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        h.cli.setRunningPIDs([42])
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now())
+        #expect(await engine.checkQuotaExhaustionWatchdog() == nil)
+        #expect(await engine.checkQuotaExhaustionWatchdog() == .noChange(reason: "no-healthy-alternative"))
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
 }

@@ -716,6 +716,74 @@ struct AntigravityVaultTests {
         try await keychain.write(service: "gemini", account: "antigravity", value: "go-keyring-base64:e30=")
         #expect(calls.value == 3)
     }
+
+    @Test func anUnchangedKeychainIsAskedOnce() async throws {
+        let dir = try makeTempDir("agy-vault-seen")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = CountingKeychain(file: dir.appendingPathComponent("keychain"))
+        let service = try await twoAccounts(in: dir, keychain)
+        _ = try await service.listAccounts()
+        let asked = await keychain.asked
+        _ = try await service.listAccounts()
+        #expect(await keychain.asked == asked)
+        // A switch asks again all the same.
+        _ = await service.vault.hasBackup(slot: 2, email: "two@example.com", fresh: true)
+        #expect(await keychain.asked == asked + 1)
+    }
+
+    @Test func aSignInFromOutsideIsSeen() async throws {
+        let dir = try makeTempDir("agy-vault-outside")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = CountingKeychain(file: dir.appendingPathComponent("keychain"))
+        let service = try await twoAccounts(in: dir, keychain)
+        #expect(try await service.listAccounts().driftedLiveEmail == nil)
+        try await keychain.write(service: service.vault.liveKeychainService, account: service.vault.liveKeychainAccount,
+                                 value: makeCredential(email: "two@example.com", refresh: "ref-2").encodedForKeychain())
+        #expect(try await service.listAccounts().driftedLiveEmail == "two@example.com")
+    }
+
+    /// Two saved accounts, the first one active.
+    private func twoAccounts(in dir: URL, _ keychain: CountingKeychain) async throws -> AntigravityUsageService {
+        let vault = AntigravityVault(directory: dir, keychain: keychain, homeDirectory: dir)
+        for name in ["one", "two"] {
+            try await keychain.write(service: vault.liveKeychainService, account: vault.liveKeychainAccount,
+                                     value: makeCredential(email: "\(name)@example.com", refresh: "ref-\(name)").encodedForKeychain())
+            _ = try await vault.addCurrent()
+        }
+        _ = try await vault.switchTo(slot: 1)
+        return AntigravityUsageService(vault: vault, cli: IsolatedMockCLI(runningPIDs: []) { _ in throw AntigravityError.noLiveCredential })
+    }
+}
+
+/// Counts how often it is asked and, like the login Keychain, rewrites its file for every change.
+private actor CountingKeychain: AntigravityKeychainStore {
+    private let items = InMemoryAntigravityKeychain()
+    private let file: URL
+    private(set) var asked = 0
+
+    init(file: URL) { self.file = file }
+
+    nonisolated var stamp: FileStamp? { FileStamp(file.path) }
+
+    func read(service: String, account: String) async throws -> String? {
+        asked += 1
+        return try await items.read(service: service, account: account)
+    }
+
+    func exists(service: String, account: String) async throws -> Bool {
+        asked += 1
+        return try await items.exists(service: service, account: account)
+    }
+
+    func write(service: String, account: String, value: String) async throws {
+        try await items.write(service: service, account: account, value: value)
+        try Data().write(to: file, options: .atomic)
+    }
+
+    func delete(service: String, account: String) async throws {
+        try await items.delete(service: service, account: account)
+        try Data().write(to: file, options: .atomic)
+    }
 }
 
 private final class NSLockBox<T>: @unchecked Sendable {

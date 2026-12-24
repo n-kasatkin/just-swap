@@ -870,22 +870,19 @@ public struct AntigravityRoster: Codable, Sendable, Equatable {
     public var accounts: [AntigravityAccount]
     public var unclaimedCount: Int
     public var driftedLiveEmail: String?
-    public var runningAgyPIDs: [Int32]
 
     public init(
         schemaVersion: Int = 1,
         activeAccountNumber: Int? = nil,
         accounts: [AntigravityAccount] = [],
         unclaimedCount: Int = 0,
-        driftedLiveEmail: String? = nil,
-        runningAgyPIDs: [Int32] = []
+        driftedLiveEmail: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.activeAccountNumber = activeAccountNumber
         self.accounts = accounts
         self.unclaimedCount = unclaimedCount
         self.driftedLiveEmail = driftedLiveEmail
-        self.runningAgyPIDs = runningAgyPIDs
     }
 
     public var activeAccount: AntigravityAccount? {

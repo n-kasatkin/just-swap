@@ -113,6 +113,8 @@ public enum AntigravityPollPolicy {
     public static let escalationMarginPct: Double = 15.0
     public static let movementDeltaPct: Double = 1.0
     public static let resetSlackSeconds: TimeInterval = 60.0
+    /// The pace at rest; readings stay younger than `AntigravityUsageStore.trustMaxAgeSeconds`.
+    public static let restInterval: TimeInterval = 1800.0
 
     public static let post429MinInterval: TimeInterval = 360.0
     public static let post429WindowSeconds: TimeInterval = 3600.0
@@ -302,6 +304,32 @@ public actor AntigravityUsageStore {
             if let retryAt, now < retryAt { return false }
             if let nextPollAt { return now >= nextPollAt }
             return true
+        }
+
+        /// Whether a routine look reads the limits: the plan says so, or no usable reading is
+        /// kept and no pause after an error runs.
+        public func needsReading(now: Date) -> Bool {
+            isDue(now: now) || decisionUsage(now: now) == nil && now >= retryAt ?? .distantPast
+        }
+
+        /// Whether a due reading can wait while nothing spends the limits and no window shows them:
+        /// they have stopped moving, no window has reset since, and the last try is recent. An active
+        /// account that can't be read keeps its retries, as long as its last reading counts.
+        public func canRest(isActive: Bool, now: Date) -> Bool {
+            guard let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < AntigravityPollPolicy.restInterval else {
+                return false
+            }
+            if lastError != nil {
+                if isActive, let lastGoodFetchedAt,
+                   now.timeIntervalSince(lastGoodFetchedAt) <= AntigravityUsageStore.trustMaxAgeSeconds { return false }
+            } else {
+                let settled = isActive ? AntigravityPollPolicy.activeIdleInterval : AntigravityPollPolicy.candidateIdleInterval
+                guard let pollIntervalSeconds, pollIntervalSeconds >= settled else { return false }
+            }
+            let reset = lastGood?.buckets(for: .all).compactMap(\.resetAt).contains {
+                $0 > lastAttemptAt && now >= $0.addingTimeInterval(AntigravityPollPolicy.resetSlackSeconds)
+            }
+            return reset != true
         }
     }
 
@@ -529,13 +557,12 @@ public actor AntigravityUsageService {
     }
 
     /// Zero-network roster assembly combining `accounts.json`, `cache/usage.json`,
-    /// Keychain presence/drift check, and active `agy` PID scan.
+    /// and Keychain presence/drift check.
     public func listAccounts() async throws -> AntigravityRoster {
         let currentNow = now()
         let state = try await vault.loadState()
         let unclaimed = (try? await vault.unclaimedEntries()) ?? []
         let drift = try? await vault.checkAndGuardKeychainDrift(reassert: false)
-        let runningPIDs = cli.runningAgyPIDs()
 
         var accounts: [AntigravityAccount] = []
         for stored in state.accounts {
@@ -581,8 +608,7 @@ public actor AntigravityUsageService {
             activeAccountNumber: state.activeAccountNumber,
             accounts: accounts,
             unclaimedCount: unclaimed.count,
-            driftedLiveEmail: drift?.drifted == true ? drift?.actualEmail : nil,
-            runningAgyPIDs: runningPIDs
+            driftedLiveEmail: drift?.drifted == true ? drift?.actualEmail : nil
         )
     }
 
@@ -601,14 +627,10 @@ public actor AntigravityUsageService {
         let isActive = state.activeAccountNumber == slot
         let priorEntry = await store.entry(for: target.email)
 
-        if !force && !priorEntry.isDue(now: currentNow) {
-            let hasDecision = priorEntry.decisionUsage(now: currentNow) != nil
-            let waitingForRetry = priorEntry.retryAt.map { currentNow < $0 } ?? false
-            if hasDecision || waitingForRetry {
-                let roster = try await listAccounts()
-                if let existing = roster.accounts.first(where: { $0.number == slot }) {
-                    return existing
-                }
+        if !force && !priorEntry.needsReading(now: currentNow) {
+            let roster = try await listAccounts()
+            if let existing = roster.accounts.first(where: { $0.number == slot }) {
+                return existing
             }
         }
 
@@ -623,12 +645,12 @@ public actor AntigravityUsageService {
             }
         }
 
-        var fingerprint = (try? await vault.backupPayload(for: slot))?.refreshTokenFingerprint ?? target.lastFingerprint
+        var fingerprint = target.lastFingerprint
 
         do {
             let useIsolatedProbe: Bool
             if isActive {
-                let drift = try await vault.checkAndGuardKeychainDrift(reassert: false)
+                let drift = try await vault.checkAndGuardKeychainDrift(reassert: false, fresh: true)
                 useIsolatedProbe = drift.drifted
             } else {
                 useIsolatedProbe = true
@@ -662,6 +684,7 @@ public actor AntigravityUsageService {
                     }
                 }
             } else {
+                fingerprint = (try? await vault.backupPayload(for: slot))?.refreshTokenFingerprint ?? fingerprint
                 rawUsage = try await cli.usageJSON()
             }
 
@@ -732,6 +755,20 @@ public actor AntigravityUsageService {
             throw AntigravityError.accountNotFound(slot)
         }
         return updated
+    }
+
+    /// Reads the limits that need it, the active account's first. `atRest`: nothing spends them and
+    /// no window shows them. Returns whether it read any.
+    func refreshDue(_ accounts: [AntigravityAccount], atRest: Bool) async -> Bool {
+        var read = false
+        for account in accounts.filter(\.active) + accounts.filter({ !$0.active && $0.isEnabled && $0.quarantine == nil }) {
+            let entry = await store.entry(for: account.email)
+            guard entry.needsReading(now: now()),
+                  !(atRest && entry.canRest(isActive: account.active, now: now())) else { continue }
+            _ = try? await refreshSlot(account.number)
+            read = true
+        }
+        return read
     }
 
     /// Refreshes all eligible slots and returns the updated roster (never aborts on single-slot errors).

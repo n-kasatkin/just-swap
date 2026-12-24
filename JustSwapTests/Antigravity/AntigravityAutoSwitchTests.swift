@@ -35,6 +35,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
 
     var probeUsage: AntigravityUsage?
     var probeError: Error?
+    var isolatedError: Error?
     var restartDuringProbe: Int32?
     private var isolatedCalls = 0
     private var liveCalls = 0
@@ -61,6 +62,7 @@ private final class StubAntigravityCLI: AntigravityCLIProtocol, @unchecked Senda
 
     func fetchUsageIsolated(credentialJSON: Data) async throws -> (usage: AntigravityUsage, updatedCredentialJSON: Data?) {
         lock.withLock { isolatedCalls += 1 }
+        if let isolatedError { throw isolatedError }
         let usage = try await usageJSON()
         return (usage, nil)
     }
@@ -797,8 +799,59 @@ struct AntigravityAutoSwitchTests {
         h.clock.advance(by: 200)
         h.cli.setRunningPIDs([42])
         h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now())
-        #expect(await engine.checkQuotaExhaustionWatchdog() == nil)
         #expect(await engine.checkQuotaExhaustionWatchdog() == .noChange(reason: "no-healthy-alternative"))
         #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func aTargetThatCannotBeReadIsTriedOncePerTick() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 95, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        // Stops the reading before anything is recorded.
+        h.cli.probeError = CancellationError()
+        for tick in 1...2 {
+            await h.engine.runTickOnce()
+            #expect(h.cli.liveProbeCount() == tick)
+            h.clock.advance(by: 60)
+        }
+        #expect(try await h.vault.loadState().activeAccountNumber == 1)
+    }
+
+    @Test func aSpentAccountLeavesOnTheLastTrustedReading() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com"])
+        defer { h.cleanup() }
+        await h.seedUsage(email: "b@ex.com", usage: makeUsage(gemini5hUsed: 10, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.clock.advance(by: 200)
+        await h.seedUsage(email: "a@ex.com", usage: makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        h.cli.probeError = AntigravityError.cliTimeout(seconds: 5)
+        await h.engine.runTickOnce()
+        #expect(h.cli.liveProbeCount() == 1)
+        #expect(try await h.vault.loadState().activeAccountNumber == 2)
+    }
+
+    @Test func theWatchdogTriesEachTargetOnceAndThenLeaves() async throws {
+        let h = try await TestHarness(accounts: ["a@ex.com", "b@ex.com", "c@ex.com"])
+        defer { h.cleanup() }
+        let engine = AntigravityAutoSwitchEngine(
+            vault: h.vault, usageService: h.usageService, cli: h.cli, herdrRestarter: h.herdr,
+            detectExhaustion: { _, now in .init(logFile: "cli.log", reason: "429", detectedAt: now) },
+            now: { h.clock.now() }
+        )
+        for (email, used) in [("b@ex.com", 10.0), ("c@ex.com", 20.0)] {
+            await h.seedUsage(email: email, usage: makeUsage(gemini5hUsed: used, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now()))
+        }
+        h.clock.advance(by: 200)
+        h.cli.setRunningPIDs([42])
+        await h.herdr.setInspection(.init(available: true, panes: [
+            AntigravityHerdrPane(paneID: "w1:p1", conversationID: "conv-1", pid: 42, status: "working")
+        ]))
+        await h.herdr.setPostResumeEmail("b@ex.com")
+        h.cli.probeUsage = makeUsage(gemini5hUsed: 100, geminiWeeklyUsed: 10, geminiWeeklyReset: nil, now: h.clock.now())
+        h.cli.isolatedError = AntigravityError.cliTimeout(seconds: 5)
+        _ = await engine.checkQuotaExhaustionWatchdog()
+        #expect(h.cli.isolatedProbeCount() == 2)
+        #expect(try await h.vault.loadState().activeAccountNumber == 2)
     }
 }

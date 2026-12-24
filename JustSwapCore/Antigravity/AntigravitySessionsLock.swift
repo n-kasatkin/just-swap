@@ -23,11 +23,21 @@ public final class AntigravitySessionsLock: Sendable {
         self.timeout = timeout
     }
 
-    /// Nil when another app keeps it past the timeout.
-    func acquire() async -> Held? {
+    /// Another app can take the lock only once its file exists.
+    public func create() {
+        let fd = openFile()
+        if fd >= 0 { close(fd) }
+    }
+
+    private func openFile() -> Int32 {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
-        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        return open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    }
+
+    /// Nil when another app keeps it past the timeout.
+    func acquire() async -> Held? {
+        let fd = openFile()
         guard fd >= 0 else { return nil }
         let deadline = ContinuousClock.now + timeout
         var waited = false

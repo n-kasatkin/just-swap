@@ -58,6 +58,7 @@ final class AntigravityAppModel {
     @ObservationIgnored private let previewWindow: Bool
     @ObservationIgnored private var controlSocket: AntigravityControlSocket?
     @ObservationIgnored private var controlSocketFailed = false
+    private let sessionsLock: AntigravitySessionsLock
     /// Opens the popover content in a window.
     @ObservationIgnored var showWindow: (@MainActor () -> Void)?
 
@@ -115,14 +116,16 @@ final class AntigravityAppModel {
         self.herdrRestarter = herdrRestarter
         let service = AntigravityUsageService(vault: vault, cli: cli)
         self.usageService = service
+        let sessionsLock = AntigravitySessionsLock(
+            url: SupervisorLock.defaultDirectory.appendingPathComponent("sessions.lock")
+        )
+        self.sessionsLock = sessionsLock
         let coordinator = AntigravitySwitchCoordinator(
             vault: vault,
             cli: cli,
             herdrRestarter: herdrRestarter,
             usageStore: service.store,
-            sessionsLock: AntigravitySessionsLock(
-                url: SupervisorLock.defaultDirectory.appendingPathComponent("sessions.lock")
-            )
+            sessionsLock: sessionsLock
         )
         self.coordinator = coordinator
         self.engine = AntigravityAutoSwitchEngine(
@@ -256,6 +259,7 @@ final class AntigravityAppModel {
     /// answers there, the next try takes it once that copy has quit.
     private func openControlSocket() async {
         guard startupComplete, !previewWindow, controlSocket == nil else { return }
+        sessionsLock.create()
         let control = AntigravityControl(
             app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             usageService: usageService, engine: engine, coordinator: coordinator,

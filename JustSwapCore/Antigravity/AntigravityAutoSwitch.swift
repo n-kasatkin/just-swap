@@ -405,88 +405,91 @@ public actor AntigravityAutoSwitchEngine {
             var isUnderAllLines: Bool { !binding.over }
         }
 
-        let candidates: [Candidate] = roster.accounts.compactMap { acct in
-            guard acct.number != active.number,
-                  watchdogEvictedAtBySlot[acct.number] == nil,
-                  acct.isEnabled,
-                  acct.quarantine == nil,
-                  acct.hasStoredCredential,
-                  acct.usageError == nil,
-                  acct.health(for: pool, now: checkNow).verificationURL == nil,
-                  let usage = acct.usage,
-                  let binding = AntigravitySwitchMath.bindingBucket(
-                      for: usage,
-                      pool: pool,
-                      threshold: acct.threshold ?? globalThreshold,
-                      weeklyThreshold: weeklyThreshold,
-                      scale: globalThreshold
-                  ),
-                  let rawHeadroom = AntigravitySwitchMath.rawHeadroom(for: usage, pool: pool),
-                  rawHeadroom > 0 else {
-                return nil
+        func candidates() -> [Candidate] {
+            roster.accounts.compactMap { acct in
+                guard acct.number != active.number,
+                      watchdogEvictedAtBySlot[acct.number] == nil,
+                      acct.isEnabled,
+                      acct.quarantine == nil,
+                      acct.hasStoredCredential,
+                      acct.usageError == nil,
+                      acct.health(for: pool, now: checkNow).verificationURL == nil,
+                      let usage = acct.usage,
+                      let binding = AntigravitySwitchMath.bindingBucket(
+                          for: usage,
+                          pool: pool,
+                          threshold: acct.threshold ?? globalThreshold,
+                          weeklyThreshold: weeklyThreshold,
+                          scale: globalThreshold
+                      ),
+                      let rawHeadroom = AntigravitySwitchMath.rawHeadroom(for: usage, pool: pool),
+                      rawHeadroom > 0 else {
+                    return nil
+                }
+                return Candidate(
+                    account: acct,
+                    binding: binding,
+                    rawHeadroom: rawHeadroom,
+                    weeklyReset: AntigravitySwitchMath.weeklyResetDate(for: usage, pool: pool)
+                )
             }
-            return Candidate(
-                account: acct,
-                binding: binding,
-                rawHeadroom: rawHeadroom,
-                weeklyReset: AntigravitySwitchMath.weeklyResetDate(for: usage, pool: pool)
-            )
         }
 
-        let chosen: Candidate?
-        switch settings.strategy {
-        case "priority-consume-first":
-            chosen = candidates
-                .filter(\.isUnderAllLines)
-                .sorted { lhs, rhs in
-                    if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+        func choose(_ candidates: [Candidate]) -> Candidate? {
+            switch settings.strategy {
+            case "priority-consume-first":
+                return candidates
+                    .filter(\.isUnderAllLines)
+                    .sorted { lhs, rhs in
+                        if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                        let lr = lhs.weeklyReset ?? .distantFuture
+                        let rr = rhs.weeklyReset ?? .distantFuture
+                        if lr != rr { return lr < rr }
+                        if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
+                            return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
+                        }
+                        return lhs.account.number < rhs.account.number
+                    }
+                    .first
+            case "consume-first":
+                let underLine = candidates
+                    .filter(\.isUnderAllLines)
+                    .sorted { lhs, rhs in
+                        let lr = lhs.weeklyReset ?? .distantFuture
+                        let rr = rhs.weeklyReset ?? .distantFuture
+                        if lr != rr { return lr < rr }
+                        if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
+                            return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
+                        }
+                        return lhs.account.number < rhs.account.number
+                    }
+                return underLine.first ?? candidates.sorted { lhs, rhs in
                     let lr = lhs.weeklyReset ?? .distantFuture
                     let rr = rhs.weeklyReset ?? .distantFuture
                     if lr != rr { return lr < rr }
+                    if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
+                    return lhs.account.number < rhs.account.number
+                }.first
+            default: // "best" & "weekly-first" emergency ordering
+                return candidates.sorted { lhs, rhs in
                     if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
                         return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
                     }
+                    if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
                     return lhs.account.number < rhs.account.number
-                }
-                .first
-        case "consume-first":
-            let underLine = candidates
-                .filter(\.isUnderAllLines)
-                .sorted { lhs, rhs in
-                    let lr = lhs.weeklyReset ?? .distantFuture
-                    let rr = rhs.weeklyReset ?? .distantFuture
-                    if lr != rr { return lr < rr }
-                    if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
-                        return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
-                    }
-                    return lhs.account.number < rhs.account.number
-                }
-            chosen = underLine.first ?? candidates.sorted { lhs, rhs in
-                let lr = lhs.weeklyReset ?? .distantFuture
-                let rr = rhs.weeklyReset ?? .distantFuture
-                if lr != rr { return lr < rr }
-                if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
-                return lhs.account.number < rhs.account.number
-            }.first
-        default: // "best" & "weekly-first" emergency ordering
-            chosen = candidates.sorted { lhs, rhs in
-                if lhs.binding.lineHeadroom != rhs.binding.lineHeadroom {
-                    return lhs.binding.lineHeadroom > rhs.binding.lineHeadroom
-                }
-                if lhs.rawHeadroom != rhs.rawHeadroom { return lhs.rawHeadroom > rhs.rawHeadroom }
-                return lhs.account.number < rhs.account.number
-            }.first
+                }.first
+            }
         }
 
-        // The next look, two seconds later, decides again when the fresh reading rules the target out.
-        if let target = chosen, isOutdated(target.account, now: now()) {
-            guard let fresh = try? await usageService.refreshSlot(target.account.number, force: true),
-                  fresh.usageError == nil, let usage = fresh.usage,
-                  (AntigravitySwitchMath.rawHeadroom(for: usage, pool: pool) ?? 0) > 0,
-                  let binding = AntigravitySwitchMath.bindingBucket(
-                      for: usage, pool: pool, threshold: fresh.threshold ?? globalThreshold,
-                      weeklyThreshold: weeklyThreshold, scale: globalThreshold
-                  ), !binding.over || target.binding.over else { return nil }
+        // A target is read again before the switch. When none can be, the last trusted reading decides:
+        // the active account can't go on.
+        var reread: [String: AntigravityUsage] = [:]
+        var chosen = choose(candidates())
+        while let target = chosen, reread[target.account.email] == nil, isOutdated(target.account, now: now()) {
+            reread[target.account.email] = target.account.usage
+            _ = try? await usageService.refreshSlot(target.account.number, force: true)
+            roster = (try? await listAccounts(keeping: reread, pool: pool)) ?? roster
+            chosen = choose(candidates().filter { !isUnread($0.account, since: reread) }) ?? choose(candidates())
         }
 
         guard let target = chosen else {
@@ -622,9 +625,37 @@ public actor AntigravityAutoSwitchEngine {
         account.usageError == nil && account.usage.map { now.timeIntervalSince($0.fetchedAt) > Self.switchReadingAge } == true
     }
 
-    /// `confirming`: a second look at the same tick, after the accounts of a chosen switch were read again.
+    /// Whether reading the account again, noted in `reread` with its reading until then, brought nothing new.
+    private func isUnread(_ account: AntigravityAccount, since reread: [String: AntigravityUsage]) -> Bool {
+        guard let before = reread[account.email] else { return false }
+        return account.usage?.fetchedAt == before.fetchedAt
+    }
+
+    /// The accounts, where one whose reading failed again keeps the one in `reread`, unless the
+    /// failure says that a target can't be used.
+    private func listAccounts(
+        keeping reread: [String: AntigravityUsage], pool: AntigravityPoolTarget
+    ) async throws -> AntigravityRoster {
+        var roster = try await usageService.listAccounts()
+        for index in roster.accounts.indices {
+            var account = roster.accounts[index]
+            guard let before = reread[account.email], account.usageError != nil else { continue }
+            account.usage = nil
+            let keeps = switch account.health(for: pool) {
+            case .fetchError, .keychainUnavailable: true
+            default: account.active
+            }
+            guard keeps else { continue }
+            roster.accounts[index].usage = before
+            roster.accounts[index].usageError = nil
+        }
+        return roster
+    }
+
+    /// `reread`: the accounts of a chosen switch that this tick has read again, each once, with their
+    /// readings until then.
     private func evaluateTick(
-        skipRefresh: Bool, confirming: Bool = false
+        skipRefresh: Bool, reread: [String: AntigravityUsage] = [:]
     ) async -> (events: [AntigravityAutoEvent], outcome: AntigravitySwitchOutcome?) {
         guard await canEvaluateAutomaticSwitch() else { return ([], nil) }
         var emitted: [AntigravityAutoEvent] = []
@@ -660,8 +691,8 @@ public actor AntigravityAutoSwitchEngine {
         let initialPIDs = Set(cli.runningAgyPIDs())
         var roster: AntigravityRoster
         do {
-            roster = try await usageService.listAccounts()
-            if !skipRefresh && !confirming {
+            roster = try await listAccounts(keeping: reread, pool: settings.pool)
+            if !skipRefresh && reread.isEmpty {
                 let atRest = await !limitsShown() && !cli.isSpending()
                 if await usageService.refreshDue(roster.accounts, atRest: atRest) {
                     let sourceEmail = roster.activeAccount?.email
@@ -732,7 +763,7 @@ public actor AntigravityAutoSwitchEngine {
             }
         }
 
-        if !confirming {
+        if reread.isEmpty {
             emitted.append(await publish(.poll(
                 timestamp: tickNow,
                 activeSlot: active.number,
@@ -774,7 +805,8 @@ public actor AntigravityAutoSwitchEngine {
                 && item.account.health(for: pool).verificationURL == nil
         }
         let peers = evaluatedAll.filter(eligible)
-        let candidates = peers.filter { $0.binding != nil && $0.account.usageError == nil }
+        let readable = peers.filter { $0.binding != nil && $0.account.usageError == nil }
+        var candidates = readable.filter { !isUnread($0.account, since: reread) }
 
         // Release no-return bar once the previously-left account has recovered >= SPENT_HEADROOM_PCT.
         if let leftSlot = state.lastLeftSlot,
@@ -1038,7 +1070,19 @@ public actor AntigravityAutoSwitchEngine {
             return (chosen, noSwitchReason)
         }
 
-        let (chosen, noSwitchReason) = choose(candidates)
+        var (chosen, noSwitchReason) = choose(candidates)
+        if isEmergency, chosen == nil {
+            // The active account can't go on, so the last trusted readings decide.
+            candidates = readable
+            (chosen, noSwitchReason) = choose(readable)
+        } else if !isEmergency, isUnread(active, since: reread) || chosen == nil && candidates.count < readable.count {
+            emitted.append(await publish(.noSwitch(
+                timestamp: tickNow,
+                reason: "reading-failed",
+                detail: "Limits could not be read again before a switch"
+            )))
+            return (emitted, nil)
+        }
         guard let target = chosen else {
             await coordinator.cancelPendingAutomaticSwitch(reason: noSwitchReason ?? "no-candidate")
             let allExhausted = activeExhausted
@@ -1063,12 +1107,14 @@ public actor AntigravityAutoSwitchEngine {
             return (emitted, nil)
         }
         if !skipRefresh {
-            let outdated = [active, target.account].filter { isOutdated($0, now: tickNow) }
+            let outdated = [active, target.account].filter { reread[$0.email] == nil && isOutdated($0, now: tickNow) }
             if !outdated.isEmpty {
+                var reread = reread
                 for account in outdated {
+                    reread[account.email] = account.usage
                     _ = try? await usageService.refreshSlot(account.number, force: true)
                 }
-                let confirmed = await evaluateTick(skipRefresh: false, confirming: true)
+                let confirmed = await evaluateTick(skipRefresh: false, reread: reread)
                 return (emitted + confirmed.events, confirmed.outcome)
             }
         }
